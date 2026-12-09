@@ -20,6 +20,7 @@ const SFX_SOURCES: Record<SfxName, string[]> = {
 class SoundService {
     private uiVolume = UI_VOLUME_DEFAULT;
     private actionVolume = ACTION_VOLUME_DEFAULT;
+    private menuVolume: number | null = null;
 
     constructor() {
         // Listen for external volume changes
@@ -41,6 +42,10 @@ class SoundService {
 
     getUiVolume(): number { return this.uiVolume; }
 
+    setMenuVolume(volume: number | null) {
+        this.menuVolume = volume;
+    }
+
     setActionVolume(volume: number) {
         const v = Math.max(0, Math.min(1, Number(volume)));
         this.actionVolume = v;
@@ -51,8 +56,9 @@ class SoundService {
 
     playUi(name: Extract<SfxName, 'ui_click' | 'ui_toggle' | 'ui_menu_focus' | 'ui_menu_ok'>) {
         const src = SFX_SOURCES[name];
-        if (!src) return;
-        new Howl({ src, volume: this.uiVolume, html5: false }).play();
+        const volume = this.menuVolume ?? this.uiVolume;
+        if (!src || volume === 0) return;
+        new Howl({ src, volume, html5: false }).play();
     }
 
     playAction(name: Extract<SfxName, 'action_confirm' | 'action_error'>) {

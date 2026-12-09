@@ -33,6 +33,8 @@ import { soundService } from './services/soundService';
 const SAVE_KEY_GAMESTATE = 'gemini-fallout-rpg-gamestate';
 const SAVE_KEY_STORY = 'gemini-fallout-rpg-storyhistory';
 const SAVE_KEY_AUDIO = 'gemini-fallout-rpg-audio';
+const MENU_VOLUME_KEY = 'menu-volume';
+const MENU_MUSIC_MUTED_KEY = 'menu-music-muted';
 const AMBIENCE_VOLUME = (() => { try { return Number(localStorage.getItem('ambient-volume') || '0.6'); } catch { return 0.6; } })();
 const CROSSFADE_MS = 2500;
 const BRACED_MENTION_REGEX = /@\{([^}]+)\}/g;
@@ -88,6 +90,16 @@ const App: React.FC = () => {
   const [isStarted, setIsStarted] = useState<boolean>(false);
   const [isCreatingCharacter, setIsCreatingCharacter] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [menuVolume, setMenuVolume] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem(MENU_VOLUME_KEY) ?? '0.5');
+      if (Number.isFinite(saved) && saved >= 0 && saved <= 1) return saved;
+    } catch {}
+    return 0.5;
+  });
+  const [isMenuMusicMuted, setIsMenuMusicMuted] = useState(() => {
+    try { return localStorage.getItem(MENU_MUSIC_MUTED_KEY) === 'true'; } catch { return false; }
+  });
   const [isQuestLogOpen, setIsQuestLogOpen] = useState<boolean>(false);
   const [inventoryModal, setInventoryModal] = useState<{ open: boolean; itemName?: string }>({ open: false });
   const [isLevelUpOpen, setIsLevelUpOpen] = useState<boolean>(false);
@@ -115,6 +127,7 @@ const App: React.FC = () => {
   // Howler.js ambience instance and current key
   const ambienceRef = useRef<Howl | null>(null);
   const ambienceKeyRef = useRef<string | null>(null);
+  const menuAudioRef = useRef({ volume: menuVolume, muted: isMenuMusicMuted });
   const mentionOptions = useMemo(() => buildMentionOptions(gameState), [gameState]);
 
   useEffect(() => {
@@ -124,10 +137,23 @@ const App: React.FC = () => {
     }
   }, []);
 
-  // Mute/unmute globally
+  // The game's mute setting applies while playing.
   useEffect(() => {
-    Howler.mute(isMuted);
-  }, [isMuted]);
+    Howler.mute(isStarted && isMuted);
+  }, [isStarted, isMuted]);
+
+  useEffect(() => {
+    menuAudioRef.current = { volume: menuVolume, muted: isMenuMusicMuted };
+    soundService.setMenuVolume(isStarted ? null : menuVolume);
+    if (!isStarted && ambienceKeyRef.current === 'main_menu') {
+      ambienceRef.current?.volume(menuVolume);
+      ambienceRef.current?.mute(isMenuMusicMuted);
+    }
+    try {
+      localStorage.setItem(MENU_VOLUME_KEY, String(menuVolume));
+      localStorage.setItem(MENU_MUSIC_MUTED_KEY, String(isMenuMusicMuted));
+    } catch {}
+  }, [isStarted, menuVolume, isMenuMusicMuted]);
 
   // Handle ambience playback with howler.js
   useEffect(() => {
@@ -139,6 +165,7 @@ const App: React.FC = () => {
 
     // If the same ambience is already active, ensure play/pause matches mute state
     if (ambienceKeyRef.current === nextKey && ambienceRef.current) {
+      if (!isStarted) return;
       const snd = ambienceRef.current;
       if (!isMuted) {
         // Try play if not playing
@@ -181,12 +208,13 @@ const App: React.FC = () => {
       const snd = new Howl({
         src: sources,
         loop: true,
-        volume: 0,
+        volume: isStarted ? 0 : menuAudioRef.current.volume,
+        mute: !isStarted && menuAudioRef.current.muted,
         html5: false,
         onplayerror: () => {
           // Retry after unlock as per howler docs
           snd.once('unlock', () => {
-            if (!isMuted) snd.play();
+            if (!isStarted || !isMuted) snd.play();
           });
         },
       });
@@ -194,7 +222,9 @@ const App: React.FC = () => {
       ambienceRef.current = snd;
       ambienceKeyRef.current = nextKey;
 
-      if (!isMuted) {
+      if (!isStarted) {
+        snd.play();
+      } else if (!isMuted) {
         try {
           const ambientBase = Number(localStorage.getItem('ambient-volume') || AMBIENCE_VOLUME);
           const targetVol = isRadioPlaying ? ambientBase * 0.35 : ambientBase;
@@ -227,6 +257,7 @@ const App: React.FC = () => {
   // React live to ambient-volume-change from SoundControls
   useEffect(() => {
     const handler = (e: Event) => {
+      if (!isStarted) return;
       const v = (e as CustomEvent).detail?.volume;
       if (typeof v !== 'number') return;
       const snd = ambienceRef.current;
@@ -238,7 +269,7 @@ const App: React.FC = () => {
     };
     window.addEventListener('ambient-volume-change', handler as EventListener);
     return () => window.removeEventListener('ambient-volume-change', handler as EventListener);
-  }, [isRadioPlaying]);
+  }, [isRadioPlaying, isStarted]);
 
   // Play UI/action sounds in a few key places
   useEffect(() => {
@@ -419,7 +450,12 @@ const App: React.FC = () => {
         // Ensure we have a session id
         try { await mintSession(); } catch {}
         const openingAction = profile
-            ? `The game begins. The player character is ${profile.name || 'an unnamed drifter'}. Background: ${profile.background} Generate the starting scenario for them in the Mojave desert, reflecting this background and their S.P.E.C.I.A.L. stats, and ${profile.openingHint}.`
+            ? [
+                `The game begins. The player character is ${profile.name || 'an unnamed drifter'}.`,
+                profile.background ? `Background: ${profile.background}` : '',
+                `Generate the starting scenario in the Mojave desert, reflecting the character's background and S.P.E.C.I.A.L. stats, and ${profile.openingHint}.`,
+                'Use the current inventory as the starting loadout. Treat any additional gear as something the player must find or obtain during play.',
+            ].filter(Boolean).join('\n')
             : "The game begins. Generate the starting scenario for a lone wanderer in the Mojave desert, and create a starting quest to find out who they are.";
         const initialState = await getNextGameState(baseState, openingAction);
         processGameUpdate(initialState);
@@ -622,10 +658,10 @@ const App: React.FC = () => {
           );
       }
       return (
-          <div className="w-full h-screen flex flex-col items-center justify-center bg-black p-4">
+          <div className="w-full min-h-screen flex flex-col items-center justify-center bg-black p-4">
               {/* ambience handled by howler.js */}
               <h1 className="text-6xl text-glow mb-4">{GAME_TITLE}</h1>
-              <p className="text-xl mb-8">A Gemini-Powered Text Adventure</p>
+              <p className="text-xl mb-8">LLM powered</p>
               <div className="flex flex-col sm:flex-row gap-4">
                 <button 
                     onClick={handleNewGameClick}
@@ -648,6 +684,34 @@ const App: React.FC = () => {
                     className="px-8 py-4 bg-black/50 border-2 border-[#15ff00]/50 text-[#15ff00] text-2xl hover:bg-green-900/50 transition-all duration-300 text-glow"
                 >
                     API KEYS
+                </button>
+              </div>
+              <div className="mt-6 flex w-full max-w-sm items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  <label htmlFor="menu-volume" className="flex justify-between gap-2 text-sm">
+                    Menu volume
+                    <span aria-hidden="true">{Math.round(menuVolume * 100)}%</span>
+                  </label>
+                  <input
+                    id="menu-volume"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={menuVolume}
+                    aria-valuetext={`${Math.round(menuVolume * 100)}%`}
+                    onChange={event => setMenuVolume(event.currentTarget.valueAsNumber)}
+                    className="sound-vol w-full bg-transparent cursor-pointer"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsMenuMusicMuted(muted => !muted)}
+                  className={`shrink-0 rounded border px-3 py-1 text-sm ${isMenuMusicMuted
+                    ? 'border-red-500/60 text-red-400'
+                    : 'border-[#15ff00]/60 text-[#15ff00]'}`}
+                >
+                  {isMenuMusicMuted ? 'Unmute music' : 'Mute music'}
                 </button>
               </div>
               <SessionBrowser onContinue={handleContinueSession} disabled={isLoading} />

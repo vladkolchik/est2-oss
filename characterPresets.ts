@@ -1,7 +1,6 @@
 import type { SPECIAL, InventoryItem } from './types';
 
-// Every preset (and any custom build) must spend exactly this many SPECIAL
-// points — the classic 7 attributes x 5, matching the original fixed start.
+// The standard budget is 7 attributes x 5. Players can disable it at creation.
 export const SPECIAL_CREATION_BUDGET = 35;
 
 export interface CharacterPreset {
@@ -27,6 +26,17 @@ export interface CharacterProfile {
 }
 
 export const CHARACTER_PRESETS: CharacterPreset[] = [
+  {
+    id: 'custom',
+    label: 'Custom Character',
+    tagline: 'Write your own background and choose your starting gear.',
+    defaultName: '',
+    special: { strength: 5, perception: 5, endurance: 5, charisma: 5, intelligence: 5, agility: 5, luck: 5 },
+    background: '',
+    inventory: [],
+    statusEffects: [],
+    openingHint: 'create a starting quest suited to this character',
+  },
   {
     id: 'classic-wanderer',
     label: 'Lone Wanderer',

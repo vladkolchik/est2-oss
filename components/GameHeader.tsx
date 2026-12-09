@@ -141,52 +141,6 @@ const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onTog
                 </div>
               )}
             </div>
-            {/* Scoped styles for sound sliders matching radio style */}
-            <style>{`
-              .sound-vol { 
-                -webkit-appearance: none; 
-                appearance: none; 
-                background: transparent; 
-              }
-              .sound-vol:focus { outline: none; }
-              .sound-vol::-webkit-slider-runnable-track {
-                height: 4px;
-                background: rgba(21, 255, 0, 0.3);
-                border-radius: 9999px;
-              }
-              .sound-vol::-webkit-slider-thumb {
-                -webkit-appearance: none;
-                appearance: none;
-                width: 12px;
-                height: 12px;
-                border-radius: 2px;
-                background: #15ff00;
-                border: 1px solid rgba(21, 255, 0, 0.9);
-                box-shadow: 0 0 8px rgba(21, 255, 0, 0.6);
-                margin-top: -4px;
-              }
-              .sound-vol:hover::-webkit-slider-thumb {
-                box-shadow: 0 0 10px rgba(21, 255, 0, 0.8);
-              }
-              .sound-vol::-moz-range-track {
-                height: 4px;
-                background: rgba(21, 255, 0, 0.3);
-                border-radius: 9999px;
-              }
-              .sound-vol::-moz-range-progress {
-                height: 4px;
-                background: rgba(21, 255, 0, 0.6);
-                border-radius: 9999px;
-              }
-              .sound-vol::-moz-range-thumb {
-                width: 12px;
-                height: 12px;
-                border-radius: 2px;
-                background: #15ff00;
-                border: 1px solid rgba(21, 255, 0, 0.9);
-                box-shadow: 0 0 8px rgba(21, 255, 0, 0.6);
-              }
-            `}</style>
              <button 
                 onMouseEnter={() => soundService.playUi('ui_menu_focus')}
                 onClick={() => { soundService.playUi('ui_menu_ok'); onSaveGame(); }} 
