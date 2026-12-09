@@ -4,6 +4,7 @@ import NarratorControls from './NarratorControls';
 import RadioControls from './RadioControls';
 import { ttsService } from '../services/ttsService';
 import { soundService } from '../services/soundService';
+import type { RadioFeed } from '../services/radioNews';
 
 interface GameHeaderProps {
   title: string;
@@ -23,6 +24,8 @@ interface GameHeaderProps {
   narratorSequenceId?: string;
   // Radio wiring
   onRadioPlayingChange?: (isPlaying: boolean) => void;
+  radioFeed: RadioFeed;
+  isTurnPending: boolean;
 }
 
 const MuteIcon = () => (
@@ -40,8 +43,9 @@ const UnmuteIcon = () => (
 );
 
 
-const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onToggleMute, onSaveGame, saveMessage, onOpenMap, onOpenApiKeys, isImageGenEnabled, onToggleImageGen, imageMode, onToggleImageMode, narratorText, narratorSequence, narratorSequenceId, onRadioPlayingChange }) => {
+const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onToggleMute, onSaveGame, saveMessage, onOpenMap, onOpenApiKeys, isImageGenEnabled, onToggleImageGen, imageMode, onToggleImageMode, narratorText, narratorSequence, narratorSequenceId, onRadioPlayingChange, radioFeed, isTurnPending }) => {
   const [isNarratorEnabled, setIsNarratorEnabled] = useState(false);
+  const [isNarratorSpeaking, setIsNarratorSpeaking] = useState(false);
   // Sound dropdown state
   const [isSoundOpen, setIsSoundOpen] = useState(false);
   const soundRef = useRef<HTMLDivElement>(null);
@@ -192,11 +196,17 @@ const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onTog
                 text={narratorText}
                 isEnabled={isNarratorEnabled}
                 onToggleEnabled={() => setIsNarratorEnabled(prev => !prev)}
+                onSpeakingChange={setIsNarratorSpeaking}
                 variant="header"
                 sequence={narratorSequence}
                 sequenceId={narratorSequenceId}
             />
-            <RadioControls isMutedGlobal={isMuted} onRadioPlayingChange={onRadioPlayingChange} />
+            <RadioControls
+                isMutedGlobal={isMuted}
+                onRadioPlayingChange={onRadioPlayingChange}
+                feed={radioFeed}
+                isBulletinBlocked={isTurnPending || isNarratorSpeaking}
+            />
             {saveMessage && <span className="text-base opacity-90 animate-pulse">{saveMessage}</span>}
         </div>
       <div className="text-right">

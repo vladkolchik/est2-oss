@@ -72,6 +72,8 @@ export interface GameState {
   suggestedActions?: string[];
 }
 
+export type GameTurnUpdate = Partial<GameState> & { radioBulletin?: string };
+
 export type StoryEntry =
   | { type: 'narrative'; text: string }
   | { type: 'action'; text: string }

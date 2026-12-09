@@ -2,13 +2,17 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Howl } from 'howler';
 import { RADIO_STREAMS } from '../constants';
 import { soundService } from '../services/soundService';
+import { getRadioReport, RADIO_TIME_INTERVAL_MS, RADIO_TURN_INTERVAL, type RadioFeed } from '../services/radioNews';
+import { GEMINI_VOICES, ttsService, type SpeechAudio } from '../services/ttsService';
 
 interface RadioControlsProps {
     isMutedGlobal: boolean;
     onRadioPlayingChange?: (isPlaying: boolean) => void;
+    feed: RadioFeed;
+    isBulletinBlocked: boolean;
 }
 
-const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPlayingChange }) => {
+const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPlayingChange, feed, isBulletinBlocked }) => {
     const howlRef = useRef<Howl | null>(null);
     const shouldAutoplayRef = useRef<boolean>(false);
     const dropdownRef = useRef<HTMLDivElement>(null);
@@ -27,6 +31,13 @@ const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPla
         }
     });
     const [error, setError] = useState<string | null>(null);
+    const [preparedBulletin, setPreparedBulletin] = useState<SpeechAudio | null>(null);
+    const [isBroadcasting, setIsBroadcasting] = useState(false);
+    const bulletinSoundRef = useRef<Howl | null>(null);
+    const bulletinRequestRef = useRef<AbortController | null>(null);
+    const previousBulletinRef = useRef({ attemptTurn: 0, reportTurn: 0, attemptedAt: 0 });
+    const volumeRef = useRef(volume);
+    const isRadioAudible = isPlaying && !isBuffering && !isMutedGlobal && volume > 0;
 
     const stationList: Array<{ key: keyof typeof RADIO_STREAMS; label: string }> = [
         { key: 'new_vegas', label: 'Radio New Vegas (F:NV)' },
@@ -132,11 +143,94 @@ const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPla
 
     // React to local volume changes
     useEffect(() => {
-        const h = howlRef.current;
-        if (!h) return;
-        try { h.volume(volume); } catch {}
+        volumeRef.current = volume;
+        howlRef.current?.volume(isBroadcasting ? volume * 0.25 : volume);
+        bulletinSoundRef.current?.volume(volume);
+    }, [volume, isBroadcasting]);
+
+    useEffect(() => {
         try { localStorage.setItem('radio-volume', String(volume)); } catch {}
     }, [volume]);
+
+    // Generate at most one short report in the background. The same candidate is
+    // never retried during this playthrough, even if speech synthesis fails.
+    useEffect(() => {
+        if (!isRadioAudible) {
+            bulletinRequestRef.current?.abort();
+            bulletinRequestRef.current = null;
+            setPreparedBulletin(null);
+            return;
+        }
+        if (isBulletinBlocked || preparedBulletin || feed.turn < RADIO_TURN_INTERVAL) return;
+
+        const prepareBulletin = () => {
+            if (bulletinRequestRef.current || !howlRef.current?.playing()) return;
+            const previous = previousBulletinRef.current;
+            const now = Date.now();
+            if (feed.turn - previous.attemptTurn < RADIO_TURN_INTERVAL
+                || (previous.attemptedAt > 0 && now - previous.attemptedAt < RADIO_TIME_INTERVAL_MS)) return;
+            const report = getRadioReport(feed, previous.reportTurn);
+            if (!report) return;
+
+            const request = new AbortController();
+            bulletinRequestRef.current = request;
+            previousBulletinRef.current = { attemptTurn: feed.turn, reportTurn: report.turn, attemptedAt: now };
+            void ttsService.synthesizeSpeech(report.text, { voiceName: GEMINI_VOICES.CHARON, signal: request.signal })
+                .then(audio => {
+                    if (!request.signal.aborted) setPreparedBulletin(audio);
+                })
+                .catch(() => { /* Keep playing music if there is no usable speech provider. */ })
+                .finally(() => {
+                    if (bulletinRequestRef.current === request) bulletinRequestRef.current = null;
+                });
+        };
+
+        prepareBulletin();
+        const timer = window.setInterval(prepareBulletin, 2000);
+        return () => window.clearInterval(timer);
+    }, [feed, isRadioAudible, isBulletinBlocked, preparedBulletin, stationKey]);
+
+    useEffect(() => () => bulletinRequestRef.current?.abort(), []);
+
+    useEffect(() => {
+        if (!preparedBulletin || !isRadioAudible || isBulletinBlocked || !howlRef.current?.playing()) return;
+
+        const url = URL.createObjectURL(preparedBulletin.blob);
+        let started = false;
+        let disposed = false;
+        const finish = () => {
+            if (!disposed) setPreparedBulletin(null);
+        };
+        const sound = new Howl({
+            src: [url],
+            format: [preparedBulletin.format],
+            volume: volumeRef.current,
+            onplay: () => {
+                if (disposed) return;
+                started = true;
+                previousBulletinRef.current = {
+                    ...previousBulletinRef.current,
+                    attemptedAt: Date.now(),
+                };
+                setIsBroadcasting(true);
+            },
+            onend: finish,
+            onloaderror: finish,
+            onplayerror: finish,
+        });
+        bulletinSoundRef.current = sound;
+        sound.play();
+
+        return () => {
+            disposed = true;
+            bulletinSoundRef.current = null;
+            sound.unload();
+            URL.revokeObjectURL(url);
+            setIsBroadcasting(false);
+            // If narration interrupted an already audible report, do not replay it.
+            if (started) setPreparedBulletin(current => current === preparedBulletin ? null : current);
+        };
+    }, [preparedBulletin, isRadioAudible, isBulletinBlocked, stationKey]);
 
     // Listen to external radio volume changes from SoundControls
     useEffect(() => {

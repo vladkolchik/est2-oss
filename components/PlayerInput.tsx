@@ -1,5 +1,6 @@
 
 import React, { useMemo, useRef, useState } from 'react';
+import { extractMentionsFromText } from '../services/mentions';
 
 interface PlayerInputProps {
   onAction: (action: string, mentions?: string[]) => void;
@@ -11,31 +12,6 @@ interface ActiveMention {
   start: number;
   end: number;
   query: string;
-}
-
-const BRACED_MENTION_REGEX = /@\{([^}]+)\}/g;
-const SIMPLE_MENTION_REGEX = /(^|\s)@([^\s@{}]+)/g;
-
-function extractMentionsFromText(text: string): string[] {
-  const input = String(text || '');
-  if (!input) return [];
-
-  const values: string[] = [];
-  let match: RegExpExecArray | null;
-
-  BRACED_MENTION_REGEX.lastIndex = 0;
-  while ((match = BRACED_MENTION_REGEX.exec(input)) !== null) {
-    const value = String(match[1] || '').trim();
-    if (value) values.push(value);
-  }
-
-  SIMPLE_MENTION_REGEX.lastIndex = 0;
-  while ((match = SIMPLE_MENTION_REGEX.exec(input)) !== null) {
-    const value = String(match[2] || '').trim();
-    if (value) values.push(value);
-  }
-
-  return Array.from(new Set(values)).slice(0, 12);
 }
 
 function findActiveMention(text: string, caret: number): ActiveMention | null {

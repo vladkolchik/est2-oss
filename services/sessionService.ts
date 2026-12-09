@@ -1,8 +1,78 @@
-import type { GameState } from '../types';
+import type { GameState, GameTurnUpdate, StoryEntry } from '../types';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (import.meta.env.PROD ? '' : 'http://localhost:3001');
 
 const ACCESS_KEY_STORAGE_KEY = 'gemini-fallout-rpg-accesskey';
+const LOCAL_SAVE_KEY = 'est2-local-save-v1';
+const LEGACY_GAME_STATE_KEY = 'gemini-fallout-rpg-gamestate';
+const LEGACY_STORY_KEY = 'gemini-fallout-rpg-storyhistory';
+const LEGACY_AUDIO_KEY = 'gemini-fallout-rpg-audio';
+const LEGACY_SESSION_ID_KEY = 'gemini-fallout-rpg-sessionId';
+
+// Keep the active session scoped to this tab. The local save persists its own ID.
+let activeSessionId: string | null = null;
+
+export function getActiveSessionId(): string | null {
+    return activeSessionId;
+}
+
+export function adoptSessionId(sessionId: string | null): void {
+    activeSessionId = sessionId;
+}
+
+interface SaveAudioSettings {
+    isMuted?: boolean;
+    radioVolume?: number;
+    radioStation?: string;
+    narratorVolume?: number;
+    ambientVolume?: number;
+    uiVolume?: number;
+}
+
+interface LocalSave {
+    gameState: GameState;
+    story: StoryEntry[];
+    sessionId: string | null;
+    audio?: SaveAudioSettings;
+}
+
+export function hasLocalSave(): boolean {
+    return localStorage.getItem(LOCAL_SAVE_KEY) !== null || localStorage.getItem(LEGACY_GAME_STATE_KEY) !== null;
+}
+
+export function writeLocalSave(save: LocalSave): void {
+    localStorage.setItem(LOCAL_SAVE_KEY, JSON.stringify(save));
+}
+
+export function readLocalSave(): LocalSave | null {
+    const saved = localStorage.getItem(LOCAL_SAVE_KEY);
+    if (saved !== null) {
+        const save = JSON.parse(saved) as LocalSave;
+        if (!save?.gameState?.player || !save.gameState.location || !Array.isArray(save.story)
+            || (save.sessionId !== null && typeof save.sessionId !== 'string')) {
+            throw new Error('Invalid local save');
+        }
+        return save;
+    }
+
+    const savedState = localStorage.getItem(LEGACY_GAME_STATE_KEY);
+    if (savedState === null) return null;
+    const gameState = JSON.parse(savedState) as GameState & { sessionId?: string };
+    const story = JSON.parse(localStorage.getItem(LEGACY_STORY_KEY) ?? 'null') as StoryEntry[];
+    if (!gameState?.player || !gameState.location || !Array.isArray(story)) {
+        throw new Error('Invalid legacy local save');
+    }
+
+    let audio: SaveAudioSettings | undefined;
+    try { audio = JSON.parse(localStorage.getItem(LEGACY_AUDIO_KEY) ?? 'null') ?? undefined; } catch {}
+    return {
+        gameState,
+        story,
+        sessionId: typeof gameState.sessionId === 'string' && gameState.sessionId
+            ? gameState.sessionId : localStorage.getItem(LEGACY_SESSION_ID_KEY),
+        audio,
+    };
+}
 
 export interface SessionSummary {
     sessionId: string;
@@ -22,7 +92,7 @@ export interface SessionSnapshot {
     lastTurn: {
         turnNo: number;
         currentState: Partial<GameState>;
-        nextState: Partial<GameState>;
+        nextState: GameTurnUpdate;
     };
 }
 

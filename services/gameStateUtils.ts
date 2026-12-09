@@ -1,4 +1,4 @@
-import type { GameState, StoryEntry } from '../types';
+import type { GameState, GameTurnUpdate, StoryEntry } from '../types';
 
 export interface NarrationSegment {
     type: 'narrative' | 'dialogue';
@@ -49,7 +49,7 @@ export function parseDescriptionEntries(raw: string): { entries: StoryEntry[]; s
 // on top of the existing inventory, awards XP and handles level-ups. This is
 // the single source of truth for state merging — used both for live turns and
 // for restoring a cloud session from its last recorded turn.
-export function applyGameUpdate(prev: GameState, update: Partial<GameState>): { state: GameState; leveledUp: boolean } {
+export function applyGameUpdate(prev: GameState, { radioBulletin: _radioBulletin, ...update }: GameTurnUpdate): { state: GameState; leveledUp: boolean } {
     const newInventory = [...prev.player.inventory];
 
     update.inventoryChanges?.added?.forEach(newItem => {

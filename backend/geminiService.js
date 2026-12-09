@@ -40,6 +40,7 @@ RULES:
 10.  **JSON Output ONLY:** Your entire response must be a single, valid JSON object matching the provided schema. Do not include any text or markdown before or after the JSON block.
 11.  **Honor GraphRAG Chains:** If CONTEXT contains a GRAPH RAG CONTEXT section, preserve those causal links and long-arc consequences in the immediate narration.
 12.  **Player Background:** 'player.background' is who the character WAS — use it for personality, skills and NPC reactions, but do NOT steer every scene back to it. The active quests drive the current story.
+13.  **Radio bulletin (optional):** Include 'radioBulletin' only when this turn's visible narration establishes a new, noteworthy public event or publicly circulating rumor (e.g. a road closure or a missing caravan reported by townsfolk). Write 1–2 brief sentences, at most 300 characters, in the narration's language as an original local radio host. Report only public facts stated in the visible narration, keep rumors attributed, and omit private conversations, hidden causes, quest spoilers, player secrets, routine actions and old news. Omit the field when nothing qualifies.
 `;
 
 // This schema is copied directly from your frontend `geminiService.ts`
@@ -183,6 +184,10 @@ const responseSchema = {
             type: Type.INTEGER,
             description: "Experience points awarded to the player for their action. Awarded for completing quests, winning combat, or other significant achievements."
         },
+        radioBulletin: {
+            type: Type.STRING,
+            description: "Optional short radio script about a new public event established in this turn."
+        },
         suggestedActions: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
@@ -308,6 +313,7 @@ async function getNextGameState(currentState, playerAction, sessionId, mentions 
     const stateToSend = { ...currentState };
     delete stateToSend.suggestedActions;
     delete stateToSend.xpAwarded;
+    delete stateToSend.radioBulletin;
     const normalizedMentions = normalizeMentions(mentions);
     // Fail fast (401) before any context building when no usable text key exists.
     const textProvider = byok.requireTextProvider(TEXT_PROVIDER);
@@ -369,6 +375,12 @@ Generate the next game state based on the player's action.
 
             const jsonText = response.text.trim();
             nextState = JSON.parse(jsonText);
+        }
+        const bulletin = typeof nextState.radioBulletin === 'string' ? nextState.radioBulletin.trim() : '';
+        if (bulletin && bulletin.length <= 300) {
+            nextState.radioBulletin = bulletin;
+        } else {
+            delete nextState.radioBulletin;
         }
         return {
             nextState,

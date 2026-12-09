@@ -1,51 +1,12 @@
-import type { GameState } from '../types';
+import type { GameState, GameTurnUpdate } from '../types';
 import type { SceneDescriptor } from './sceneRenderer';
 import { byokHeaders, readByokWarnings, toByokError } from './byokService';
+import { getActiveSessionId, adoptSessionId } from './sessionService';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (import.meta.env.PROD ? '' : 'http://localhost:3001');
 
-const SESSION_STORAGE_KEY = 'gemini-fallout-rpg-sessionId';
-
-function getStoredSessionId(): string | null {
-    try {
-        return localStorage.getItem(SESSION_STORAGE_KEY);
-    } catch {
-        return null;
-    }
-}
-
-// Adopt an existing session (e.g. picked from the cloud session browser)
-// so subsequent /api/action calls continue it.
-export function adoptSessionId(sessionId: string) {
-    setStoredSessionId(sessionId);
-}
-
-function setStoredSessionId(sessionId: string | null) {
-    try {
-        if (sessionId) {
-            localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
-        } else {
-            localStorage.removeItem(SESSION_STORAGE_KEY);
-        }
-    } catch {
-        // ignore storage errors
-    }
-}
-
-export async function mintSession(): Promise<string> {
-    const r = await fetch(`${BACKEND_URL}/api/mint-session`, { method: 'POST' });
-    if (!r.ok) {
-        throw new Error('Failed to mint session');
-    }
-    const j = await r.json();
-    const sid = j.sessionId || r.headers.get('x-session-id');
-    if (!sid) throw new Error('Minted session missing id');
-    setStoredSessionId(sid);
-    return sid;
-}
-
 export async function clearSession(sessionId?: string): Promise<void> {
-    const sid = sessionId || getStoredSessionId();
+    const sid = sessionId || getActiveSessionId();
     if (!sid) return;
     const r = await fetch(`${BACKEND_URL}/api/clear-session`, {
         method: 'POST',
@@ -61,9 +22,9 @@ export async function clearSession(sessionId?: string): Promise<void> {
     }
 }
 
-export async function getNextGameState(currentState: GameState, playerAction: string, mentions: string[] = []): Promise<Partial<GameState>> {
+export async function getNextGameState(currentState: GameState, playerAction: string, mentions: string[] = []): Promise<GameTurnUpdate> {
     try {
-        const sid = getStoredSessionId();
+        const sid = getActiveSessionId();
         const normalizedMentions = Array.from(
             new Set(
                 (Array.isArray(mentions) ? mentions : [])
@@ -100,7 +61,7 @@ export async function getNextGameState(currentState: GameState, playerAction: st
         const data = await response.json();
         const newSid: string | null = data.sessionId || response.headers.get('x-session-id');
         if (newSid && newSid !== sid) {
-            setStoredSessionId(newSid);
+            adoptSessionId(newSid);
         }
         return data;
     } catch (error) {
@@ -131,7 +92,7 @@ export async function fetchSceneDescriptor(description: string, locationName?: s
 
 export async function generateImage(prompt: string): Promise<string> {
     try {
-        const sid = getStoredSessionId();
+        const sid = getActiveSessionId();
         const response = await fetch(`${BACKEND_URL}/api/generate-image`, {
             method: 'POST',
             headers: {

@@ -24,6 +24,13 @@ export interface TTSOptions {
     outputFormat?: string;
     voiceName?: string; // For Gemini TTS
     speaker?: string; // For Silero TTS
+    signal?: AbortSignal;
+}
+
+export interface SpeechAudio {
+    blob: Blob;
+    format: 'mp3' | 'wav';
+    provider: TTSProvider;
 }
 
 export interface NarratorState {
@@ -87,17 +94,16 @@ class TTSService {
     private isPaused = false;
     private currentProvider: TTSProvider = TTSProvider.GEMINI;
     private currentText = '';
-    private currentAudioFormat: 'mp3' | 'wav' = 'mp3';
     private lastObjectUrl: string | null = null;
     private currentSoundId: number | null = null;
-    private audioCache: Map<string, { blob: Blob; format: 'mp3' | 'wav' }> = new Map();
+    private audioCache = new Map<string, SpeechAudio>();
     private narratorVolume: number = (() => { try { return Number(localStorage.getItem('narrator-volume') || '0.8'); } catch { return 0.8; } })();
     // Sequence state
     private sequenceQueue: TTSSegment[] = [];
     private sequenceIndex = -1;
     private sequenceActive = false;
     private currentSequenceId: string | null = null;
-    private sequenceUrls: string[] = [];
+    private sequenceAudio: SpeechAudio[] = [];
     private voiceProfile = {
         narrator: GEMINI_VOICES.ENCELADUS,
         male: GEMINI_VOICES.ORUS,
@@ -133,7 +139,7 @@ class TTSService {
         return [provider, ...defaultOrder.filter(p => p !== provider)];
     }
 
-    private async synthesizeWith(provider: TTSProvider, text: string, options: TTSOptions = {}): Promise<string> {
+    private async synthesizeWith(provider: TTSProvider, text: string, options: TTSOptions): Promise<SpeechAudio> {
         switch (provider) {
             case TTSProvider.GEMINI: return await this.geminiTTS(text, options);
             case TTSProvider.CHIRP: return await this.chirpTTS(text, options);
@@ -142,13 +148,15 @@ class TTSService {
         }
     }
 
-    /**
-     * Convert text to speech using the specified provider, falling back to the others on failure
-     */
-    async textToSpeech(text: string, options: TTSOptions = {}): Promise<string> {
-        const provider = options.provider || TTSProvider.GEMINI;
-        let lastError: any = null;
+    private async synthesizeWithFallback(
+        text: string,
+        provider: TTSProvider,
+        optionsForProvider: (provider: TTSProvider) => TTSOptions,
+    ): Promise<SpeechAudio> {
+        let lastError: unknown;
         for (const p of this.getFallbackOrder(provider)) {
+            const options = optionsForProvider(p);
+            options.signal?.throwIfAborted();
             // Skip paid voices with no usable key (BYOK) instead of burning a 401 per segment
             const keyProviders = TTS_KEY_PROVIDERS[p];
             if (keyProviders && !canUseAnyProvider(keyProviders)) continue;
@@ -156,12 +164,21 @@ class TTSService {
                 if (p !== provider) console.log(`🔄 Falling back to ${p} TTS...`);
                 return await this.synthesizeWith(p, text, options);
             } catch (error) {
+                options.signal?.throwIfAborted();
                 console.warn(`❌ ${p} TTS failed:`, error);
                 lastError = error;
             }
         }
         console.error('❌ All TTS providers failed:', lastError);
         throw new Error('All TTS providers failed. Please check your API configuration.');
+    }
+
+    // Audio synthesis is shared by the narrator and the radio. Playback is owned by each caller.
+    async synthesizeSpeech(text: string, options: TTSOptions = {}): Promise<SpeechAudio> {
+        const provider = options.provider ?? TTSProvider.GEMINI;
+        return this.synthesizeWithFallback(text, provider, p => p === provider
+            ? options
+            : { signal: options.signal });
     }
 
     /**
@@ -183,21 +200,18 @@ class TTSService {
     /**
      * Gemini TTS implementation
      */
-    private async geminiTTS(text: string, options: TTSOptions = {}): Promise<string> {
+    private async geminiTTS(text: string, options: TTSOptions): Promise<SpeechAudio> {
         const voiceName = options.voiceName || TTS_CONFIG.gemini.defaultVoice;
         const model = TTS_CONFIG.gemini.model;
         const cacheKey = this.buildCacheKey(TTSProvider.GEMINI, { voiceName, model }, text);
         const cached = this.audioCache.get(cacheKey);
-        if (cached) {
-            this.currentProvider = TTSProvider.GEMINI;
-            this.currentAudioFormat = cached.format;
-            return URL.createObjectURL(cached.blob);
-        }
+        if (cached) return cached;
         
         console.log('🎤 Requesting Gemini TTS:', { voiceName, model });
 
         const response = await fetch(TTS_CONFIG.gemini.endpoint, {
             method: 'POST',
+            signal: options.signal,
             headers: { 'Content-Type': 'application/json', ...byokHeaders() },
             body: JSON.stringify({ text, voiceName, model }),
         });
@@ -207,35 +221,28 @@ class TTSService {
             throw new Error(err.error || 'Gemini TTS failed');
         }
 
-        // Receive audio and convert to blob URL
-        const blob = await response.blob();
-        this.audioCache.set(cacheKey, { blob, format: 'wav' });
-        const audioUrl = URL.createObjectURL(blob);
-        this.currentProvider = TTSProvider.GEMINI;
-        this.currentAudioFormat = 'wav';
-        return audioUrl;
+        const audio: SpeechAudio = { blob: await response.blob(), format: 'wav', provider: TTSProvider.GEMINI };
+        this.audioCache.set(cacheKey, audio);
+        return audio;
     }
 
     /**
      * ElevenLabs TTS implementation (fallback)
      */
-    private async elevenLabsTTS(text: string, options: TTSOptions = {}): Promise<string> {
+    private async elevenLabsTTS(text: string, options: TTSOptions): Promise<SpeechAudio> {
         const voiceId = options.voiceId || TTS_CONFIG.elevenlabs.defaultVoiceId;
         const modelId = options.modelId || TTS_CONFIG.elevenlabs.defaultModelId;
         const outputFormat = options.outputFormat || TTS_CONFIG.elevenlabs.defaultOutputFormat;
 
         const cacheKey = this.buildCacheKey(TTSProvider.ELEVENLABS, { voiceId, modelId, outputFormat }, text);
         const cached = this.audioCache.get(cacheKey);
-        if (cached) {
-            this.currentProvider = TTSProvider.ELEVENLABS;
-            this.currentAudioFormat = cached.format;
-            return URL.createObjectURL(cached.blob);
-        }
+        if (cached) return cached;
 
         console.log('🎤 Requesting ElevenLabs TTS:', { voiceId, modelId });
 
         const response = await fetch(TTS_CONFIG.elevenlabs.endpoint, {
             method: 'POST',
+            signal: options.signal,
             headers: { 'Content-Type': 'application/json', ...byokHeaders() },
             body: JSON.stringify({ text, voiceId, modelId, outputFormat }),
         });
@@ -245,32 +252,25 @@ class TTSService {
             throw new Error(err.error || 'ElevenLabs TTS failed');
         }
 
-        // Receive audio/mpeg and convert to blob URL
-        const blob = await response.blob();
-        this.audioCache.set(cacheKey, { blob, format: 'mp3' });
-        const audioUrl = URL.createObjectURL(blob);
-        this.currentProvider = TTSProvider.ELEVENLABS;
-        this.currentAudioFormat = 'mp3';
-        return audioUrl;
+        const audio: SpeechAudio = { blob: await response.blob(), format: 'mp3', provider: TTSProvider.ELEVENLABS };
+        this.audioCache.set(cacheKey, audio);
+        return audio;
     }
 
     /**
      * Chirp 3 HD TTS implementation
      */
-    private async chirpTTS(text: string, options: TTSOptions = {}): Promise<string> {
+    private async chirpTTS(text: string, options: TTSOptions): Promise<SpeechAudio> {
         const voiceName = options.voiceName || TTS_CONFIG.chirp.defaultVoice;
         const languageCode = 'en-US';
 
         const cacheKey = this.buildCacheKey(TTSProvider.CHIRP, { voiceName, languageCode }, text);
         const cached = this.audioCache.get(cacheKey);
-        if (cached) {
-            this.currentProvider = TTSProvider.CHIRP;
-            this.currentAudioFormat = cached.format;
-            return URL.createObjectURL(cached.blob);
-        }
+        if (cached) return cached;
 
         const response = await fetch(TTS_CONFIG.chirp.endpoint, {
             method: 'POST',
+            signal: options.signal,
             headers: { 'Content-Type': 'application/json', ...byokHeaders() },
             body: JSON.stringify({ 
                 text, 
@@ -284,33 +284,27 @@ class TTSService {
             throw new Error(err.error || 'Chirp TTS failed');
         }
 
-        const blob = await response.blob();
-        this.audioCache.set(cacheKey, { blob, format: 'mp3' });
-        const audioUrl = URL.createObjectURL(blob);
-        this.currentProvider = TTSProvider.CHIRP;
-        this.currentAudioFormat = 'mp3';
-        return audioUrl;
+        const audio: SpeechAudio = { blob: await response.blob(), format: 'mp3', provider: TTSProvider.CHIRP };
+        this.audioCache.set(cacheKey, audio);
+        return audio;
     }
 
     /**
      * Silero TTS implementation (self-hosted, proxied by the backend)
      */
-    private async sileroTTS(text: string, options: TTSOptions = {}): Promise<string> {
+    private async sileroTTS(text: string, options: TTSOptions): Promise<SpeechAudio> {
         const speaker = options.speaker || TTS_CONFIG.silero.defaultSpeaker;
         const sampleRate = String(TTS_CONFIG.silero.sampleRate);
 
         const cacheKey = this.buildCacheKey(TTSProvider.SILERO, { speaker, sampleRate }, text);
         const cached = this.audioCache.get(cacheKey);
-        if (cached) {
-            this.currentProvider = TTSProvider.SILERO;
-            this.currentAudioFormat = cached.format;
-            return URL.createObjectURL(cached.blob);
-        }
+        if (cached) return cached;
 
         console.log('🎤 Requesting Silero TTS:', { speaker });
 
         const response = await fetch(TTS_CONFIG.silero.endpoint, {
             method: 'POST',
+            signal: options.signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ text, speaker, sampleRate: TTS_CONFIG.silero.sampleRate }),
         });
@@ -320,42 +314,38 @@ class TTSService {
             throw new Error(err.error || 'Silero TTS failed');
         }
 
-        const blob = await response.blob();
-        this.audioCache.set(cacheKey, { blob, format: 'wav' });
-        const audioUrl = URL.createObjectURL(blob);
-        this.currentProvider = TTSProvider.SILERO;
-        this.currentAudioFormat = 'wav';
-        return audioUrl;
+        const audio: SpeechAudio = { blob: await response.blob(), format: 'wav', provider: TTSProvider.SILERO };
+        this.audioCache.set(cacheKey, audio);
+        return audio;
     }
 
     /**
      * Play audio from URL using Howler
      */
-    async playAudio(audioUrl: string): Promise<void> {
+    private async playAudio(audio: SpeechAudio): Promise<void> {
         try {
             // Stop any currently playing audio
             this.stopAudio();
 
+            const audioUrl = URL.createObjectURL(audio.blob);
             this.lastObjectUrl = audioUrl;
+            this.currentProvider = audio.provider;
+            const finish = () => {
+                if (this.currentAudio === sound) this.stopAudio();
+            };
             const sound = new Howl({
                 src: [audioUrl],
                 html5: true,
-                format: [this.currentAudioFormat],
+                format: [audio.format],
                 volume: this.narratorVolume,
-                onend: () => {
-                    this.isPlaying = false;
-                    this.isPaused = false;
-                    this.currentAudio = null;
-                    this.currentSoundId = null;
-                    this.currentText = '';
-                    try { if (this.lastObjectUrl) URL.revokeObjectURL(this.lastObjectUrl); } catch {}
-                    this.lastObjectUrl = null;
-                },
+                onend: finish,
                 onloaderror: (_id, error) => {
                     console.error('❌ Audio load error:', error);
+                    finish();
                 },
                 onplayerror: (_id, error) => {
                     console.error('❌ Audio play error:', error);
+                    finish();
                 }
             });
             this.currentAudio = sound;
@@ -385,10 +375,10 @@ class TTSService {
         if (this.sequenceActive && this.currentSequenceId === incomingId && options.appendIfSameId !== false) {
             const toAppend = segments.filter(s => s && s.text && s.text.trim().length > 0);
             if (toAppend.length === 0) return;
-            // Prefetch URLs for appended segments
-            const newUrls = await Promise.all(toAppend.map(seg => this.generateAudioUrlForSegment(seg, provider)));
+            const audio = await Promise.all(toAppend.map(seg => this.synthesizeSegment(seg, provider)));
+            if (this.currentSequenceId !== incomingId) return;
             this.sequenceQueue.push(...toAppend);
-            this.sequenceUrls.push(...newUrls);
+            this.sequenceAudio.push(...audio);
             // Do not interrupt; current 'ended' handler will pick these up
             return;
         }
@@ -400,8 +390,14 @@ class TTSService {
         this.sequenceActive = this.sequenceQueue.length > 0;
         this.currentSequenceId = incomingId;
         if (!this.sequenceActive) return;
-        // Prefetch all segment URLs concurrently
-        this.sequenceUrls = await Promise.all(this.sequenceQueue.map(seg => this.generateAudioUrlForSegment(seg, provider)));
+        try {
+            const audio = await Promise.all(this.sequenceQueue.map(seg => this.synthesizeSegment(seg, provider)));
+            if (this.currentSequenceId !== incomingId) return;
+            this.sequenceAudio = audio;
+        } catch (error) {
+            if (this.currentSequenceId === incomingId) this.stopAudio();
+            throw error;
+        }
 
         const playNext = async () => {
             this.sequenceIndex += 1;
@@ -416,7 +412,7 @@ class TTSService {
             }
             const seg = this.sequenceQueue[this.sequenceIndex];
             this.currentText = seg.text;
-            const audioUrl = this.sequenceUrls[this.sequenceIndex];
+            const clip = this.sequenceAudio[this.sequenceIndex];
 
             // Play with Howler and chain to next on end/error
             try {
@@ -424,11 +420,13 @@ class TTSService {
                     try { this.currentAudio.stop(); } catch {}
                     try { this.currentAudio.unload(); } catch {}
                 }
+                const audioUrl = URL.createObjectURL(clip.blob);
                 this.lastObjectUrl = audioUrl;
+                this.currentProvider = clip.provider;
                 const sound = new Howl({
                     src: [audioUrl],
                     html5: true,
-                    format: [this.currentAudioFormat],
+                    format: [clip.format],
                     volume: this.narratorVolume,
                     onend: async () => {
                         try { if (this.lastObjectUrl) URL.revokeObjectURL(this.lastObjectUrl); } catch {}
@@ -469,7 +467,7 @@ class TTSService {
 
     /** Jump to a specific segment index in the active sequence */
     async jumpTo(index: number): Promise<void> {
-        if (!this.sequenceActive) return;
+        if (!this.sequenceActive || !this.sequenceAudio.length) return;
         const bounded = Math.max(0, Math.min(index, this.sequenceQueue.length - 1));
         this.sequenceIndex = bounded - 1; // playNext will ++ to bounded
         // Stop current sound and trigger next
@@ -478,8 +476,8 @@ class TTSService {
             try { this.currentAudio.unload(); } catch {}
             this.currentAudio = null;
         }
-        // Reuse current provider and urls
-        const provider = this.currentProvider;
+        if (this.lastObjectUrl) URL.revokeObjectURL(this.lastObjectUrl);
+        this.lastObjectUrl = null;
         const playNext = async () => {
             this.sequenceIndex += 1;
             if (this.sequenceIndex >= this.sequenceQueue.length) {
@@ -492,11 +490,13 @@ class TTSService {
             }
             const seg = this.sequenceQueue[this.sequenceIndex];
             this.currentText = seg.text;
-            const audioUrl = this.sequenceUrls[this.sequenceIndex];
+            const clip = this.sequenceAudio[this.sequenceIndex];
             try {
+                const audioUrl = URL.createObjectURL(clip.blob);
                 this.lastObjectUrl = audioUrl;
+                this.currentProvider = clip.provider;
                 const sound = new Howl({
-                    src: [audioUrl], html5: true, format: [this.currentAudioFormat], volume: this.narratorVolume,
+                    src: [audioUrl], html5: true, format: [clip.format], volume: this.narratorVolume,
                     onend: async () => { try { if (this.lastObjectUrl) URL.revokeObjectURL(this.lastObjectUrl); } catch {} this.lastObjectUrl = null; this.currentSoundId = null; await playNext(); },
                     onloaderror: async () => { try { if (this.lastObjectUrl) URL.revokeObjectURL(this.lastObjectUrl); } catch {} this.lastObjectUrl = null; this.currentSoundId = null; await playNext(); },
                     onplayerror: async () => { try { if (this.lastObjectUrl) URL.revokeObjectURL(this.lastObjectUrl); } catch {} this.lastObjectUrl = null; this.currentSoundId = null; await playNext(); },
@@ -518,9 +518,9 @@ class TTSService {
     async next(): Promise<void> { await this.jumpTo(this.sequenceIndex + 1); }
 
     /**
-     * Generate audio URL for a segment with per-provider mapping and robust fallback.
+     * Synthesize a segment using each provider's voice mapping.
      */
-    private async generateAudioUrlForSegment(seg: TTSSegment, provider: TTSProvider): Promise<string> {
+    private async synthesizeSegment(seg: TTSSegment, provider: TTSProvider): Promise<SpeechAudio> {
         const roleKey: 'narrator' | 'male' | 'female' | 'unknown' = seg.role === 'narrator'
             ? 'narrator'
             : seg.gender === 'male'
@@ -529,27 +529,14 @@ class TTSService {
                     ? 'female'
                     : 'unknown';
 
-        const providers = this.getFallbackOrder(provider);
-        let lastError: any = null;
-        for (const p of providers) {
-            try {
-                if (p === TTSProvider.GEMINI) {
-                    return await this.geminiTTS(seg.text, { voiceName: this.voiceProfile[roleKey] });
-                }
-                if (p === TTSProvider.CHIRP) {
-                    return await this.chirpTTS(seg.text, { voiceName: this.chirpVoiceProfile[roleKey] });
-                }
-                if (p === TTSProvider.SILERO) {
-                    return await this.sileroTTS(seg.text, { speaker: this.sileroVoiceProfile[roleKey] });
-                }
-                // ElevenLabs
-                return await this.elevenLabsTTS(seg.text, { voiceId: this.elevenlabsVoiceProfile[roleKey] });
-            } catch (e) {
-                lastError = e;
-                continue;
+        return this.synthesizeWithFallback(seg.text, provider, p => {
+            switch (p) {
+                case TTSProvider.GEMINI: return { voiceName: this.voiceProfile[roleKey] };
+                case TTSProvider.CHIRP: return { voiceName: this.chirpVoiceProfile[roleKey] };
+                case TTSProvider.SILERO: return { speaker: this.sileroVoiceProfile[roleKey] };
+                default: return { voiceId: this.elevenlabsVoiceProfile[roleKey] };
             }
-        }
-        throw lastError || new Error('All TTS providers failed for segment');
+        });
     }
 
     /**
@@ -598,6 +585,8 @@ class TTSService {
         }
         // Reset sequence state
         this.sequenceQueue = [];
+        this.sequenceAudio = [];
+        this.currentSequenceId = null;
         this.sequenceIndex = -1;
         this.sequenceActive = false;
         this.isPlaying = false;
@@ -638,9 +627,9 @@ class TTSService {
      */
     async speakText(text: string, options: TTSOptions = {}): Promise<void> {
         try {
+            const audio = await this.synthesizeSpeech(text, options);
+            await this.playAudio(audio);
             this.currentText = text;
-            const audioUrl = await this.textToSpeech(text, options);
-            await this.playAudio(audioUrl);
         } catch (error) {
             console.error('❌ Failed to speak text:', error);
             this.currentText = '';

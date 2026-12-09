@@ -6,6 +6,7 @@ interface NarratorControlsProps {
     text: string;
     isEnabled: boolean;
     onToggleEnabled: () => void;
+    onSpeakingChange?: (speaking: boolean) => void;
     variant?: 'default' | 'header';
     // Optional structured sequence to narrate in order (narrative + dialogues)
     sequence?: Array<{ type: 'narrative' | 'dialogue'; text: string; gender?: 'male' | 'female' | 'unknown'; speaker?: string }>
@@ -17,6 +18,7 @@ const NarratorControls: React.FC<NarratorControlsProps> = ({
     text, 
     isEnabled, 
     onToggleEnabled,
+    onSpeakingChange,
     variant = 'default',
     sequence,
     sequenceId
@@ -32,6 +34,10 @@ const NarratorControls: React.FC<NarratorControlsProps> = ({
         sequenceLength: 0,
     });
     const [isLoading, setIsLoading] = useState(false);
+    const isSpeaking = isEnabled && (isLoading || (!narratorState.isPaused && (narratorState.isPlaying || narratorState.sequenceActive)));
+    useEffect(() => {
+        onSpeakingChange?.(isSpeaking);
+    }, [isSpeaking, onSpeakingChange]);
     const [error, setError] = useState<string | null>(null);
     const [isDropdownOpen, setIsDropdownOpen] = useState(false);
     const dropdownRef = useRef<HTMLDivElement>(null);

@@ -1,10 +1,12 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Howl, Howler } from 'howler';
-import type { GameState, StoryEntry, SPECIAL } from './types';
-import { getNextGameState, generateImage, fetchSceneDescriptor, mintSession, adoptSessionId } from './services/geminiService';
-import { fetchSessionSnapshot } from './services/sessionService';
+import type { GameState, GameTurnUpdate, StoryEntry, SPECIAL } from './types';
+import { getNextGameState, generateImage, fetchSceneDescriptor } from './services/geminiService';
+import { adoptSessionId, fetchSessionSnapshot, getActiveSessionId, hasLocalSave, readLocalSave, writeLocalSave } from './services/sessionService';
 import { parseDescriptionEntries, applyGameUpdate } from './services/gameStateUtils';
+import { extractMentionsFromText } from './services/mentions';
+import { EMPTY_RADIO_FEED, recordRadioTurn } from './services/radioNews';
 import SessionBrowser from './components/SessionBrowser';
 import { renderScene } from './services/sceneRenderer';
 import { getCachedDescriptor, cacheDescriptor, clearSceneCache } from './services/sceneCache';
@@ -30,38 +32,10 @@ import { ByokError, fetchByokStatus, providerLabel, type ByokProvider, type Byok
 import { ttsService } from './services/ttsService';
 import { soundService } from './services/soundService';
 
-const SAVE_KEY_GAMESTATE = 'gemini-fallout-rpg-gamestate';
-const SAVE_KEY_STORY = 'gemini-fallout-rpg-storyhistory';
-const SAVE_KEY_AUDIO = 'gemini-fallout-rpg-audio';
 const MENU_VOLUME_KEY = 'menu-volume';
 const MENU_MUSIC_MUTED_KEY = 'menu-music-muted';
 const AMBIENCE_VOLUME = (() => { try { return Number(localStorage.getItem('ambient-volume') || '0.6'); } catch { return 0.6; } })();
 const CROSSFADE_MS = 2500;
-const BRACED_MENTION_REGEX = /@\{([^}]+)\}/g;
-const SIMPLE_MENTION_REGEX = /(^|\s)@([^\s@{}]+)/g;
-
-function extractMentionsFromText(text: string): string[] {
-  const input = String(text || '');
-  if (!input) return [];
-
-  const collected: string[] = [];
-  let match: RegExpExecArray | null;
-
-  BRACED_MENTION_REGEX.lastIndex = 0;
-  while ((match = BRACED_MENTION_REGEX.exec(input)) !== null) {
-    const value = String(match[1] || '').trim();
-    if (value) collected.push(value);
-  }
-
-  SIMPLE_MENTION_REGEX.lastIndex = 0;
-  while ((match = SIMPLE_MENTION_REGEX.exec(input)) !== null) {
-    const value = String(match[2] || '').trim();
-    if (value) collected.push(value);
-  }
-
-  return Array.from(new Set(collected)).slice(0, 12);
-}
-
 function buildMentionOptions(state: GameState): string[] {
   const options = new Set<string>();
 
@@ -104,9 +78,12 @@ const App: React.FC = () => {
   const [inventoryModal, setInventoryModal] = useState<{ open: boolean; itemName?: string }>({ open: false });
   const [isLevelUpOpen, setIsLevelUpOpen] = useState<boolean>(false);
   const [isMapOpen, setIsMapOpen] = useState<boolean>(false);
-  const [saveFileExists, setSaveFileExists] = useState<boolean>(false);
+  const [saveFileExists, setSaveFileExists] = useState(() => {
+    try { return hasLocalSave(); } catch { return false; }
+  });
   const [saveMessage, setSaveMessage] = useState<string>('');
   const [isRadioPlaying, setIsRadioPlaying] = useState<boolean>(false);
+  const [radioFeed, setRadioFeed] = useState(EMPTY_RADIO_FEED);
   // BYOK: own API keys dialog, opened from the menu or when the server rejects/requires a key
   const [apiKeysModal, setApiKeysModal] = useState<{ open: boolean; provider?: ByokProvider | null; message?: string | null }>({ open: false });
   const [byokWarning, setByokWarning] = useState<{ provider: ByokProvider; text: string } | null>(null);
@@ -129,13 +106,6 @@ const App: React.FC = () => {
   const ambienceKeyRef = useRef<string | null>(null);
   const menuAudioRef = useRef({ volume: menuVolume, muted: isMenuMusicMuted });
   const mentionOptions = useMemo(() => buildMentionOptions(gameState), [gameState]);
-
-  useEffect(() => {
-    const savedGameState = localStorage.getItem(SAVE_KEY_GAMESTATE);
-    if (savedGameState) {
-        setSaveFileExists(true);
-    }
-  }, []);
 
   // The game's mute setting applies while playing.
   useEffect(() => {
@@ -322,7 +292,8 @@ const App: React.FC = () => {
     }
   }, [isImageGenEnabled, imageMode]);
 
-  const processGameUpdate = useCallback((update: Partial<GameState>, actionText?: string) => {
+  const processGameUpdate = useCallback((update: GameTurnUpdate, actionText?: string) => {
+    setRadioFeed(feed => recordRadioTurn(feed, update.radioBulletin));
     if (actionText) {
         setStoryHistory(prev => [...prev, { type: 'action', text: actionText }]);
     }
@@ -398,15 +369,17 @@ const App: React.FC = () => {
         const { state, leveledUp } = applyGameUpdate(base, snapshot.lastTurn.nextState);
 
         adoptSessionId(sessionId);
+        setRadioFeed(EMPTY_RADIO_FEED);
         setGameState(state);
         setStoryHistory(story);
         clearSceneCache();
         setCurrentImageUrl(null);
-        // Mirror into the local quick-save slot so LOAD LAST SAVE matches this session
+        // Fill an empty quick-save slot when resuming from the cloud.
         try {
-            localStorage.setItem(SAVE_KEY_GAMESTATE, JSON.stringify(state));
-            localStorage.setItem(SAVE_KEY_STORY, JSON.stringify(story));
-            setSaveFileExists(true);
+            if (!hasLocalSave()) {
+                writeLocalSave({ gameState: state, story, sessionId });
+                setSaveFileExists(true);
+            }
         } catch {}
         setIsStarted(true);
         if (leveledUp) {
@@ -438,6 +411,7 @@ const App: React.FC = () => {
     if (!isStarted) {
         setStoryHistory([]);
         setGameState(baseState);
+        setRadioFeed(EMPTY_RADIO_FEED);
     }
     setCurrentImageUrl(null);
     setImageGenError(null);
@@ -447,8 +421,9 @@ const App: React.FC = () => {
         // Clear any previous TTS cache to avoid mixing across sessions
         try { ttsService.clearCache(); } catch {}
         setIsMuted(false); // Enable audio on user interaction
-        // Ensure we have a session id
-        try { await mintSession(); } catch {}
+        // The first action without an ID starts a fresh session on the server.
+        adoptSessionId(null);
+        clearSceneCache();
         const openingAction = profile
             ? [
                 `The game begins. The player character is ${profile.name || 'an unnamed drifter'}.`,
@@ -459,18 +434,18 @@ const App: React.FC = () => {
             : "The game begins. Generate the starting scenario for a lone wanderer in the Mojave desert, and create a starting quest to find out who they are.";
         const initialState = await getNextGameState(baseState, openingAction);
         processGameUpdate(initialState);
+        setIsStarted(true);
+        setIsCreatingCharacter(false);
     } catch (e) {
         console.error(e);
         if (e instanceof ByokError) {
             setError(e.message);
             openApiKeys(e.provider, e.message);
         } else {
-            setError('Failed to initialize the wasteland. The signal is lost. Please refresh and try again.');
+            setError('Failed to start the game. Try again or return to the menu.');
         }
     } finally {
         setIsLoading(false);
-        setIsStarted(true);
-        setIsCreatingCharacter(false);
     }
   }, [processGameUpdate, isStarted, openApiKeys]);
 
@@ -516,10 +491,13 @@ const App: React.FC = () => {
 
   const handleSaveGame = () => {
     try {
-        localStorage.setItem(SAVE_KEY_GAMESTATE, JSON.stringify(gameState));
-        localStorage.setItem(SAVE_KEY_STORY, JSON.stringify(storyHistory));
-        // Persist audio config alongside the save
-        const audioConfig = {
+        const sessionId = getActiveSessionId();
+        if (hasLocalSave()) {
+          let sameSession = false;
+          try { sameSession = readLocalSave()?.sessionId === sessionId; } catch {}
+          if (!sameSession && !window.confirm('Replace the existing local save with this game?')) return;
+        }
+        const audio = {
           isMuted,
           radioVolume: Number(localStorage.getItem('radio-volume') || '0.6'),
           radioStation: localStorage.getItem('radio-station') || 'new_vegas',
@@ -527,7 +505,7 @@ const App: React.FC = () => {
           ambientVolume: Number(localStorage.getItem('ambient-volume') || '0.6'),
           uiVolume: Number(localStorage.getItem('ui-volume') || '0.8'),
         };
-        localStorage.setItem(SAVE_KEY_AUDIO, JSON.stringify(audioConfig));
+        writeLocalSave({ gameState, story: storyHistory, sessionId, audio });
         setSaveFileExists(true);
         setSaveMessage('Game Saved!');
         setTimeout(() => setSaveMessage(''), 2000); // Message disappears after 2s
@@ -540,81 +518,53 @@ const App: React.FC = () => {
 
   const handleLoadGame = () => {
       try {
-          const savedGameStateJSON = localStorage.getItem(SAVE_KEY_GAMESTATE);
-          const savedStoryHistoryJSON = localStorage.getItem(SAVE_KEY_STORY);
-
-          if (savedGameStateJSON && savedStoryHistoryJSON) {
-              const loadedGameState = JSON.parse(savedGameStateJSON) as GameState;
-              const loadedStoryHistory = JSON.parse(savedStoryHistoryJSON) as StoryEntry[];
-
-              setGameState(loadedGameState);
-              setStoryHistory(loadedStoryHistory);
-              setIsStarted(true);
-              // Restore audio config if available
-              try {
-                  const audioJSON = localStorage.getItem(SAVE_KEY_AUDIO);
-                  if (audioJSON) {
-                      const audio = JSON.parse(audioJSON) as {
-                          isMuted?: boolean; radioVolume?: number; radioStation?: string;
-                          narratorVolume?: number; ambientVolume?: number; uiVolume?: number;
-                      };
-                      if (typeof audio.isMuted === 'boolean') setIsMuted(audio.isMuted);
-                      if (typeof audio.radioVolume === 'number') {
-                          try { localStorage.setItem('radio-volume', String(audio.radioVolume)); } catch {}
-                          window.dispatchEvent(new CustomEvent('radio-volume-change', { detail: { volume: audio.radioVolume } }));
-                      }
-                      if (typeof audio.radioStation === 'string') {
-                          try { localStorage.setItem('radio-station', audio.radioStation); } catch {}
-                          window.dispatchEvent(new CustomEvent('radio-station-change', { detail: { station: audio.radioStation } }));
-                      }
-                      if (typeof audio.narratorVolume === 'number') {
-                          try { localStorage.setItem('narrator-volume', String(audio.narratorVolume)); } catch {}
-                          try { ttsService.setNarratorVolume(audio.narratorVolume); } catch {}
-                      }
-                      if (typeof audio.ambientVolume === 'number') {
-                          try { localStorage.setItem('ambient-volume', String(audio.ambientVolume)); } catch {}
-                          window.dispatchEvent(new CustomEvent('ambient-volume-change', { detail: { volume: audio.ambientVolume } }));
-                          window.dispatchEvent(new CustomEvent('action-volume-change', { detail: { volume: audio.ambientVolume } }));
-                      }
-                      if (typeof audio.uiVolume === 'number') {
-                          try { localStorage.setItem('ui-volume', String(audio.uiVolume)); } catch {}
-                          window.dispatchEvent(new CustomEvent('ui-volume-change', { detail: { volume: audio.uiVolume } }));
-                      }
-                  } else {
-                      setIsMuted(false);
-                  }
-              } catch {
-                  setIsMuted(false);
-              }
-              setError(null);
-              setCurrentImageUrl(null);
-              setImageGenError(null);
-          } else {
-              setError("No save file found or it's corrupted.");
+          const save = readLocalSave();
+          if (!save) {
+              setSaveFileExists(false);
+              setError('No local save found.');
+              return;
           }
+
+          adoptSessionId(save.sessionId);
+          setRadioFeed(EMPTY_RADIO_FEED);
+          setGameState(save.gameState);
+          setStoryHistory(save.story);
+          setIsStarted(true);
+          const audio = save.audio;
+          setIsMuted(audio?.isMuted === true);
+          if (typeof audio?.radioVolume === 'number') {
+              try { localStorage.setItem('radio-volume', String(audio.radioVolume)); } catch {}
+              window.dispatchEvent(new CustomEvent('radio-volume-change', { detail: { volume: audio.radioVolume } }));
+          }
+          if (typeof audio?.radioStation === 'string') {
+              try { localStorage.setItem('radio-station', audio.radioStation); } catch {}
+              window.dispatchEvent(new CustomEvent('radio-station-change', { detail: { station: audio.radioStation } }));
+          }
+          if (typeof audio?.narratorVolume === 'number') {
+              try { ttsService.setNarratorVolume(audio.narratorVolume); } catch {}
+          }
+          if (typeof audio?.ambientVolume === 'number') {
+              try { localStorage.setItem('ambient-volume', String(audio.ambientVolume)); } catch {}
+              window.dispatchEvent(new CustomEvent('ambient-volume-change', { detail: { volume: audio.ambientVolume } }));
+              window.dispatchEvent(new CustomEvent('action-volume-change', { detail: { volume: audio.ambientVolume } }));
+          }
+          if (typeof audio?.uiVolume === 'number') {
+              try { localStorage.setItem('ui-volume', String(audio.uiVolume)); } catch {}
+              window.dispatchEvent(new CustomEvent('ui-volume-change', { detail: { volume: audio.uiVolume } }));
+          }
+          setError(null);
+          setCurrentImageUrl(null);
+          setImageGenError(null);
       } catch (e) {
           console.error("Failed to load game:", e);
-          setError("Failed to load save file. It may be corrupted.");
-          localStorage.removeItem(SAVE_KEY_GAMESTATE);
-          localStorage.removeItem(SAVE_KEY_STORY);
-          setSaveFileExists(false);
+          setError('Could not read the local save. It may be corrupted.');
       }
   };
 
-  // UX: New Game starts a fresh session; the previous one stays in the cloud
-  // and can be resumed from the session browser (or deleted there explicitly).
-  const handleNewGameClick = useCallback(async () => {
-    const hasSave = !!localStorage.getItem(SAVE_KEY_GAMESTATE);
-    if (hasSave) {
-      const confirm = window.confirm('Start a new game session? Your current playthrough stays saved in the cloud and can be resumed from the sessions list.');
-      if (!confirm) return;
-      localStorage.removeItem(SAVE_KEY_GAMESTATE);
-      localStorage.removeItem(SAVE_KEY_STORY);
-      clearSceneCache();
-      setSaveFileExists(false);
-    }
+  const handleNewGameClick = () => {
+    setError(null);
     setIsCreatingCharacter(true);
-  }, []);
+  };
   
   const toggleMute = () => setIsMuted(prev => !prev);
   
@@ -793,6 +743,8 @@ const App: React.FC = () => {
             narratorSequence={latestSequenceRef.current?.segments || []}
             narratorSequenceId={latestSequenceRef.current?.id}
             onRadioPlayingChange={setIsRadioPlaying}
+            radioFeed={radioFeed}
+            isTurnPending={isLoading}
         />
 
         <div className="flex flex-col md:flex-row flex-grow gap-4 min-h-0">
