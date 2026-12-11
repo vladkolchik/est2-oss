@@ -2,11 +2,11 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Howl, Howler } from 'howler';
 import type { GameState, GameTurnUpdate, StoryEntry, SPECIAL } from './types';
-import { getNextGameState, generateImage, fetchSceneDescriptor } from './services/geminiService';
+import { createTurnRequestId, getNextGameState, generateImage, fetchSceneDescriptor } from './services/geminiService';
 import { adoptSessionId, fetchSessionSnapshot, getActiveSessionId, hasLocalSave, readLocalSave, writeLocalSave } from './services/sessionService';
 import { parseDescriptionEntries, applyGameUpdate } from './services/gameStateUtils';
 import { extractMentionsFromText } from './services/mentions';
-import { EMPTY_RADIO_FEED, recordRadioTurn } from './services/radioNews';
+import { EMPTY_RADIO_FEED, readSavedRadioFeed, recordRadioTurn, restoreRadioFeed } from './services/radioNews';
 import SessionBrowser from './components/SessionBrowser';
 import { renderScene } from './services/sceneRenderer';
 import { getCachedDescriptor, cacheDescriptor, clearSceneCache } from './services/sceneCache';
@@ -84,6 +84,7 @@ const App: React.FC = () => {
   const [saveMessage, setSaveMessage] = useState<string>('');
   const [isRadioPlaying, setIsRadioPlaying] = useState<boolean>(false);
   const [radioFeed, setRadioFeed] = useState(EMPTY_RADIO_FEED);
+  const [radioEpoch, setRadioEpoch] = useState(0);
   // BYOK: own API keys dialog, opened from the menu or when the server rejects/requires a key
   const [apiKeysModal, setApiKeysModal] = useState<{ open: boolean; provider?: ByokProvider | null; message?: string | null }>({ open: false });
   const [byokWarning, setByokWarning] = useState<{ provider: ByokProvider; text: string } | null>(null);
@@ -97,7 +98,7 @@ const App: React.FC = () => {
   const [isGeneratingImage, setIsGeneratingImage] = useState<boolean>(false);
   const [currentImageUrl, setCurrentImageUrl] = useState<string | null>(null);
   const [imageGenError, setImageGenError] = useState<string | null>(null);
-  const [lastTriedAction, setLastTriedAction] = useState<string | null>(null);
+  const [lastTriedAction, setLastTriedAction] = useState<{ action: string; mentions: string[]; state: GameState; requestId: string; sessionId: string | null } | null>(null);
   // Stable narration batch id per user-initiated update
   const currentNarrationBatchIdRef = useRef<string | null>(null);
   
@@ -366,10 +367,12 @@ const App: React.FC = () => {
             ...snapshot.lastTurn.currentState,
             player: { ...INITIAL_GAME_STATE.player, ...(snapshot.lastTurn.currentState.player || {}) },
         };
-        const { state, leveledUp } = applyGameUpdate(base, snapshot.lastTurn.nextState);
+        const { state, leveledUp } = applyGameUpdate(base, { ...snapshot.lastTurn.nextState, turnNo: snapshot.lastTurn.turnNo });
 
+        const restoredRadio = restoreRadioFeed(snapshot.lastTurn.turnNo, snapshot.radioHistory ?? []);
         adoptSessionId(sessionId);
-        setRadioFeed(EMPTY_RADIO_FEED);
+        setRadioFeed(restoredRadio);
+        setRadioEpoch(epoch => epoch + 1);
         setGameState(state);
         setStoryHistory(story);
         clearSceneCache();
@@ -377,7 +380,7 @@ const App: React.FC = () => {
         // Fill an empty quick-save slot when resuming from the cloud.
         try {
             if (!hasLocalSave()) {
-                writeLocalSave({ gameState: state, story, sessionId });
+                writeLocalSave({ gameState: state, story, sessionId, radioFeed: restoredRadio });
                 setSaveFileExists(true);
             }
         } catch {}
@@ -423,6 +426,7 @@ const App: React.FC = () => {
         setIsMuted(false); // Enable audio on user interaction
         // The first action without an ID starts a fresh session on the server.
         adoptSessionId(null);
+        setRadioEpoch(epoch => epoch + 1);
         clearSceneCache();
         const openingAction = profile
             ? [
@@ -449,26 +453,33 @@ const App: React.FC = () => {
     }
   }, [processGameUpdate, isStarted, openApiKeys]);
 
-  const handlePlayerAction = async (action: string, mentions: string[] = []) => {
+  const handlePlayerAction = async (action: string, mentions: string[] = [], retry?: NonNullable<typeof lastTriedAction>) => {
     if (!action.trim() || isLoading || isLevelUpOpen) return;
     setIsLoading(true);
     setError(null);
     setGameState(prev => ({...prev, suggestedActions: [] }));
-    setLastTriedAction(action);
+    const request = retry || {
+      action,
+      mentions: mentions.length ? mentions : extractMentionsFromText(action),
+      state: gameState,
+      requestId: createTurnRequestId(),
+      sessionId: getActiveSessionId(),
+    };
+    setLastTriedAction(request);
     // New narration batch id for this action
     currentNarrationBatchIdRef.current = `seq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     // Clear TTS cache to avoid cross-action reuse; ensures caching only within one action batch
     try { ttsService.clearCache(); } catch {}
     
     try {
-      const actionMentions = mentions.length ? mentions : extractMentionsFromText(action);
-      const nextState = await getNextGameState(gameState, action, actionMentions);
+      const nextState = await getNextGameState(request.state, request.action, request.mentions, request.requestId);
+      setLastTriedAction(null);
       processGameUpdate(nextState, action);
     } catch (e) {
       console.error(e);
       const errorMessage = e instanceof ByokError
         ? e.message
-        : 'Radio interference... Command not understood. Try something else.';
+        : e instanceof Error ? e.message : 'Radio interference. The turn could not be completed.';
       if (e instanceof ByokError) openApiKeys(e.provider, e.message);
       setError(errorMessage);
       setStoryHistory(prev => [...prev, { type: 'error', text: errorMessage }]);
@@ -505,7 +516,7 @@ const App: React.FC = () => {
           ambientVolume: Number(localStorage.getItem('ambient-volume') || '0.6'),
           uiVolume: Number(localStorage.getItem('ui-volume') || '0.8'),
         };
-        writeLocalSave({ gameState, story: storyHistory, sessionId, audio });
+        writeLocalSave({ gameState, story: storyHistory, sessionId, audio, radioFeed });
         setSaveFileExists(true);
         setSaveMessage('Game Saved!');
         setTimeout(() => setSaveMessage(''), 2000); // Message disappears after 2s
@@ -526,7 +537,8 @@ const App: React.FC = () => {
           }
 
           adoptSessionId(save.sessionId);
-          setRadioFeed(EMPTY_RADIO_FEED);
+          setRadioFeed(readSavedRadioFeed(save.radioFeed));
+          setRadioEpoch(epoch => epoch + 1);
           setGameState(save.gameState);
           setStoryHistory(save.story);
           setIsStarted(true);
@@ -744,6 +756,7 @@ const App: React.FC = () => {
             narratorSequenceId={latestSequenceRef.current?.id}
             onRadioPlayingChange={setIsRadioPlaying}
             radioFeed={radioFeed}
+            radioEpoch={radioEpoch}
             isTurnPending={isLoading}
         />
 
@@ -787,9 +800,9 @@ const App: React.FC = () => {
                  {error && (
                    <div className="text-center mt-2">
                      <p className="text-red-500 animate-pulse">{error}</p>
-                     {lastTriedAction && (
+                     {lastTriedAction && lastTriedAction.sessionId === getActiveSessionId() && lastTriedAction.state.turnNo === gameState.turnNo && (
                        <button
-                         onClick={() => handlePlayerAction(lastTriedAction)}
+                         onClick={() => handlePlayerAction(lastTriedAction.action, lastTriedAction.mentions, lastTriedAction)}
                          disabled={isLoading}
                          className="mt-2 px-4 py-1 bg-black/50 border border-[#15ff00] text-[#15ff00] hover:bg-green-900/40 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
                        >

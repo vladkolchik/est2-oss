@@ -57,6 +57,7 @@ export interface Quest {
 }
 
 export interface GameState {
+  turnNo?: number; // Server revision for recorded campaigns; absent in legacy saves and no-DB mode.
   description: string;
   player: Player;
   location: Location;

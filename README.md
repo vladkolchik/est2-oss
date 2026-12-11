@@ -155,8 +155,9 @@ npm run test:smoke-world-memory -- --backend-url http://127.0.0.1:3001
 
 There is an evaluation gate at `tests/eval-memory-gate.mjs` that runs regression scenarios and enforces SLO thresholds:
 
-- `memory_recall@k` (scenario-based proxy)
-- `p95 latency` from `turn_artifacts.latency_ms`
+- `memory_recall@k`: expected memory IDs from the recall probe found in the ranked memory section actually sent to the GM (up to 12 items, subject to the prompt budget). Debt/revenge are separate checks against the exact surfaced event IDs.
+- `p95_turn_latency_ms`: end-to-end from the eval client for each successful `/api/action`, including generation, synchronously awaited record work, and response read; used for the SLO.
+- `p95_context_latency_ms`: context assembly time from `turn_artifacts.latency_ms`, reported separately for diagnostics.
 - `consistency_violations` (schema/range + dead->alive sanity checks)
 - `empty_retrieval_rate`
 - `graph_used_rate_on_complex_queries`, `graph_timeout_rate`, `graph_cache_hit_rate`, `graph_context_non_empty_rate`
@@ -168,7 +169,7 @@ npm run test:eval-memory-gate -- --backend-url http://127.0.0.1:3001
 
 Optional SLO env overrides:
 ```bash
-EVAL_MAX_P95_LATENCY_MS=25000
+EVAL_MAX_P95_TURN_LATENCY_MS=25000
 EVAL_MIN_RECALL_AT_K=0.67
 EVAL_MAX_CONSISTENCY_VIOLATIONS=0
 EVAL_MAX_EMPTY_RETRIEVAL_RATE=0.60

@@ -535,14 +535,14 @@ class SupabaseWorldService {
         }).slice(0, 12);
     }
 
-    async getMentionMemoryTexts(sessionId, mentionEntityIds = [], maxCount = 8) {
+    async getMentionMemoryTexts(sessionId, mentionEntityIds = [], maxCount = 8, { includeIds = false } = {}) {
         const sid = this.normalizeSessionId(sessionId);
         const ids = Array.from(new Set((mentionEntityIds || []).map(v => String(v || '').trim()).filter(Boolean)));
         if (!sid || !ids.length) return [];
 
         const { data, error } = await this.restRequest('memory_items', {
             query: {
-                select: 'text_content,entity_ids,importance,pinned,created_at',
+                select: 'memory_id,text_content,entity_ids,importance,pinned,created_at',
                 session_id: `eq.${sid}`,
                 order: 'created_at.desc',
                 limit: 200
@@ -559,13 +559,15 @@ class SupabaseWorldService {
             .filter(row => Array.isArray(row.entity_ids) && row.entity_ids.some(id => mentionSet.has(String(id))))
             .map(row => ({
                 text: row.text_content,
+                memoryId: row.memory_id,
                 score: (row.pinned ? 1 : 0) + Number(row.importance || 0),
                 createdAt: Date.parse(row.created_at || '') || 0
             }))
             .filter(x => x.text);
 
         scored.sort((a, b) => (b.score - a.score) || (b.createdAt - a.createdAt));
-        return scored.map(x => x.text).slice(0, Math.max(2, Math.min(maxCount, 12)));
+        return scored.slice(0, Math.max(2, Math.min(maxCount, 12)))
+            .map(x => includeIds ? { text: x.text, memoryId: x.memoryId } : x.text);
     }
 
     async fetchHybridMemoryRows(sessionId, queryText, matchCount = 8) {
@@ -592,7 +594,7 @@ class SupabaseWorldService {
             console.error('fetchHybridMemories rpc failed:', error.message);
             const { data: fallback } = await this.restRequest('memory_items', {
                 query: {
-                    select: 'text_content',
+                    select: 'memory_id,text_content',
                     session_id: `eq.${sid}`,
                     order: 'created_at.desc',
                     limit: Math.max(3, matchCount)
@@ -600,7 +602,7 @@ class SupabaseWorldService {
             });
             return (fallback || [])
                 .map((x, idx) => ({
-                    memory_id: null,
+                    memory_id: x.memory_id ?? null,
                     text_content: x.text_content,
                     importance: 0.35,
                     pinned: false,
@@ -803,7 +805,7 @@ class SupabaseWorldService {
         return { questFacts, relationFacts, stateFacts, recentEvents, recentTurns };
     }
 
-    async getDueConsequences(sessionId, turnNo, locationName = null, mentionEntityIds = []) {
+    async getDueConsequences(sessionId, turnNo, locationName = null, mentionEntityIds = [], { includeIds = false } = {}) {
         const sid = this.normalizeSessionId(sessionId);
         if (!sid || !Number.isFinite(Number(turnNo)) || Number(turnNo) <= 0) return [];
 
@@ -865,7 +867,8 @@ class SupabaseWorldService {
                 .filter(Boolean)
                 .slice(0, 2);
             const actors = actorNames.length ? actorNames.join(', ') : 'Unknown actors';
-            lines.push(`[${row.event_type}] ${actors}: ${row.summary}`);
+            const text = `[${row.event_type}] ${actors}: ${row.summary}`;
+            lines.push(includeIds ? { eventId: row.event_id, text } : text);
 
             const nextPayload = {
                 ...payload,
@@ -3051,33 +3054,51 @@ class SupabaseWorldService {
         };
     }
 
-    async recordTurn(sessionId, currentState, playerAction, nextState, options = {}) {
-        const sid = this.normalizeSessionId(sessionId);
-        if (!sid || !playerAction || !nextState) return;
+    async readTurnCursor(sid, requestId, requestHash, expectedTurn) {
+        const { rows: [cursor] } = await this.db.query(
+            `select coalesce((select max(turn_no) from public.turns where session_id = $1), 0) as latest,
+                (select jsonb_build_object('result', next_state, 'hash', request_hash, 'turnNo', turn_no)
+                 from public.turns where session_id = $1 and request_id = $2) as replay`,
+            [sid, requestId]
+        );
+        if (cursor.replay) {
+            if (cursor.replay.hash !== requestHash) return { conflict: 'turn_request_conflict' };
+            return { replay: { ...cursor.replay.result, turnNo: cursor.replay.turnNo } };
+        }
+        if (expectedTurn != null && cursor.latest !== expectedTurn) return { conflict: 'turn_stale' };
+        return { latest: cursor.latest };
+    }
 
+    async recordTurn(sid, currentState, playerAction, nextState, options) {
+        if (!this.normalizeSessionId(sid) || !playerAction || !nextState) throw new Error('Invalid turn');
+        return this.db.transaction(async () => {
+            // Serialize commits across backend replicas without holding a lock during GM generation.
+            const { rows: [{ locked }] } = await this.db.query(
+                "select pg_try_advisory_xact_lock(hashtextextended('est2-turn:' || $1::text, 0)) as locked",
+                [sid]
+            );
+            if (!locked) return { conflict: 'turn_busy' };
+            const cursor = await this.readTurnCursor(sid, options.requestId, options.requestHash, options.baseTurn);
+            if (cursor.replay || cursor.conflict) return cursor;
+            const turnNo = cursor.latest + 1;
+            const result = { ...nextState, turnNo };
+            await this.writeTurn(sid, turnNo, currentState, playerAction, result, options);
+            return { result };
+        });
+    }
+
+    async writeTurn(sid, turnNo, currentState, playerAction, nextState, options) {
         const hasSession = await this.ensureSession(sid);
-        if (!hasSession) return;
+        if (!hasSession) throw new Error('Could not persist game session');
 
         const mentionContext = await this.resolveMentionEntities(
             sid,
-            Array.isArray(options?.mentions) ? options.mentions : [],
+            Array.isArray(options.mentions) ? options.mentions : [],
             playerAction
         );
         const mentionEntityIds = mentionContext.entities.map(e => e.entity_id).filter(Boolean);
-
         const candidates = this.extractEntityCandidates(currentState, nextState);
         const entityMap = await this.upsertEntities(sid, candidates);
-
-        const { data: lastTurnRows } = await this.restRequest('turns', {
-            query: {
-                select: 'turn_no',
-                session_id: `eq.${sid}`,
-                order: 'turn_no.desc',
-                limit: 1
-            }
-        });
-        const turnNo = (lastTurnRows?.[0]?.turn_no || 0) + 1;
-
         const { data: turnRows, error: turnErr } = await this.restRequest('turns', {
             method: 'POST',
             query: { select: 'turn_id' },
@@ -3088,14 +3109,15 @@ class SupabaseWorldService {
                 player_action: String(playerAction),
                 gm_description: nextState.description || null,
                 current_state: currentState || {},
-                next_state: nextState || {},
-                mentions: mentionContext.resolvedMentions || mentionContext.labels || []
+                next_state: nextState,
+                mentions: mentionContext.resolvedMentions || mentionContext.labels || [],
+                request_id: options.requestId,
+                request_hash: options.requestHash
             }]
         });
 
         if (turnErr || !turnRows?.length) {
-            console.error('recordTurn insert turn failed:', turnErr?.message || 'missing turn row');
-            return;
+            throw new Error(`Could not persist turn: ${turnErr?.message || 'missing turn row'}`);
         }
 
         const turnId = turnRows[0].turn_id;
@@ -3142,8 +3164,7 @@ class SupabaseWorldService {
         });
 
         if (eventErr || !eventRows?.length) {
-            console.error('recordTurn insert event failed:', eventErr?.message || 'missing event row');
-            return;
+            throw new Error(`Could not persist turn event: ${eventErr?.message || 'missing event row'}`);
         }
         const eventId = eventRows[0].event_id;
 
@@ -3265,7 +3286,7 @@ class SupabaseWorldService {
         });
 
         if (memoryErr || !memoryRows?.length) {
-            console.error('recordTurn insert memory failed:', memoryErr?.message || 'missing memory row');
+            throw new Error(`Could not persist turn memory: ${memoryErr?.message || 'missing memory row'}`);
         } else {
             const memoryId = memoryRows[0].memory_id;
             await this.enqueueEmbeddingJob(sid, memoryId, 'pending', null, 0);
@@ -3463,7 +3484,8 @@ class SupabaseWorldService {
                     select: 'turn_no,current_state,next_state',
                     session_id: `eq.${sid}`,
                     order: 'turn_no.desc',
-                    limit: 1
+                    // Current turn plus the 20 previous turns retained by radioNews.
+                    limit: 21
                 }
             })
         ]);
@@ -3479,6 +3501,10 @@ class SupabaseWorldService {
             snapshot: {
                 sessionId: sid,
                 turns: turns || [],
+                radioHistory: lastRows.flatMap(row => {
+                    const bulletin = row.next_state?.radioBulletin;
+                    return typeof bulletin === 'string' ? [{ turn: Number(row.turn_no), bulletin }] : [];
+                }),
                 lastTurn: {
                     turnNo: lastRows[0].turn_no,
                     currentState: lastRows[0].current_state || {},

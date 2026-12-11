@@ -1,7 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const { randomUUID } = require('crypto');
+const { createHash, randomUUID } = require('crypto');
 const { getNextGameState, generateImage } = require('./geminiService');
 const { generateSceneDescriptor } = require('./artistService');
 const supabaseWorldService = require('./supabaseWorldService');
@@ -71,7 +71,24 @@ app.get('/api/byok/status', (req, res) => {
   res.json(byok.publicStatus());
 });
 
-// Main route for handling player actions
+const TURN_CONFLICT_MESSAGES = {
+  turn_stale: 'A newer turn exists for this campaign. Continue the latest cloud save before playing again.',
+  turn_busy: 'A turn is still being committed for this campaign. Retry in a moment.',
+  turn_request_conflict: 'This request ID was already used for a different action.'
+};
+
+function sendTurnConflict(res, code) {
+  return res.status(409).json({ code, error: TURN_CONFLICT_MESSAGES[code] });
+}
+
+function sendTurn(res, sessionId, update) {
+  res.setHeader('x-session-id', sessionId);
+  const warnings = byok.getWarnings();
+  if (warnings.length) res.setHeader('x-byok-warnings', warnings.join(','));
+  return res.json({ ...update, sessionId });
+}
+
+// Main route for handling player actions.
 app.post('/api/action', async (req, res) => {
   try {
     try {
@@ -83,52 +100,70 @@ app.post('/api/action', async (req, res) => {
       });
     }
 
-    const { currentState, playerAction, mentions } = req.body;
-    const headerSessionId = req.headers['x-session-id'];
-    const bodySessionId = currentState && currentState.sessionId ? currentState.sessionId : undefined;
-    let sessionId = (typeof headerSessionId === 'string' && headerSessionId.trim()) ? headerSessionId.trim() : bodySessionId;
-    if (!sessionId) {
-      sessionId = randomUUID();
-    }
-
-    if (!currentState || !playerAction) {
+    const { currentState, playerAction, mentions, requestId: providedRequestId } = req.body || {};
+    if (!currentState || typeof currentState !== 'object' || Array.isArray(currentState)
+        || typeof playerAction !== 'string' || !playerAction.trim()) {
       return res.status(400).json({ error: 'Missing currentState or playerAction in the request body.' });
     }
+    const normalizedRequestId = supabaseWorldService.normalizeSessionId(providedRequestId);
+    if (providedRequestId != null && !normalizedRequestId) {
+      return res.status(400).json({ error: 'Invalid turn request ID.' });
+    }
+    const requestId = normalizedRequestId?.toLowerCase() || randomUUID();
+    const providedSessionId = req.headers['x-session-id'] || currentState.sessionId;
+    const normalizedSessionId = supabaseWorldService.normalizeSessionId(providedSessionId);
+    if (providedSessionId != null && !normalizedSessionId) {
+      return res.status(400).json({ error: 'Invalid game session ID.' });
+    }
+    // A replay of the opening action still resolves to its original campaign if
+    // the browser never received the response containing the session ID.
+    const sessionId = normalizedSessionId?.toLowerCase() || requestId;
+    const expectedTurn = currentState.turnNo;
+    if (expectedTurn != null && (!Number.isSafeInteger(expectedTurn) || expectedTurn < 0)) {
+      return res.status(400).json({ error: 'Invalid base turn number.' });
+    }
 
-    const normalizedMentions = Array.from(
-      new Set(
-        (Array.isArray(mentions) ? mentions : [])
-          .map((m) => String(m || '').trim())
-          .filter(Boolean)
-      )
-    ).slice(0, 12);
+    const normalizedMentions = Array.from(new Set(
+      (Array.isArray(mentions) ? mentions : []).map((m) => String(m || '').trim()).filter(Boolean)
+    )).slice(0, 12);
+    const worldEnabled = supabaseWorldService.enabled;
+    if (!worldEnabled && process.env.DATABASE_URL) {
+      return res.status(503).json({ code: 'turn_storage_unavailable', error: 'Could not save your turn. Please retry.' });
+    }
+    const { sessionId: _sessionId, ...stateForHash } = currentState;
+    const requestHash = createHash('sha256')
+      .update(JSON.stringify([playerAction, normalizedMentions, stateForHash]))
+      .digest('hex');
+    let baseTurn;
+    if (worldEnabled) {
+      const cursor = await supabaseWorldService.readTurnCursor(sessionId, requestId, requestHash, expectedTurn);
+      if (cursor.conflict) return sendTurnConflict(res, cursor.conflict);
+      if (cursor.replay) return sendTurn(res, sessionId, cursor.replay);
+      baseTurn = cursor.latest;
+    }
 
     const gmResult = await getNextGameState(currentState, playerAction, sessionId, normalizedMentions);
     const nextState = gmResult?.nextState || gmResult;
-    const contextArtifacts = gmResult?.contextArtifacts || null;
-
-    // World memory (Postgres + GraphRAG): turns/events/entities/memories/embeddings
-    if (supabaseWorldService.enabled) {
-      await supabaseWorldService.recordTurn(sessionId, currentState, playerAction, nextState, {
+    if (worldEnabled) {
+      const committed = await supabaseWorldService.recordTurn(sessionId, currentState, playerAction, nextState, {
         mentions: normalizedMentions,
-        turnArtifacts: contextArtifacts
+        turnArtifacts: gmResult?.contextArtifacts,
+        requestId,
+        requestHash,
+        baseTurn
       });
+      if (committed.conflict) return sendTurnConflict(res, committed.conflict);
+      return sendTurn(res, sessionId, committed.replay || committed.result);
     }
-
-    // Expose session id to client
-    res.setHeader('x-session-id', sessionId);
-    const byokWarnings = byok.getWarnings();
-    if (byokWarnings.length) res.setHeader('x-byok-warnings', byokWarnings.join(','));
-    try { nextState.sessionId = sessionId; } catch (_) {}
-    res.json(nextState);
+    return sendTurn(res, sessionId, nextState);
   } catch (error) {
     if (byok.sendError(res, error)) return;
     console.error('Error in /api/action:', error);
-    res.status(500).json({ error: 'A critical error occurred while processing the player action on the server.' });
+    return res.status(500).json({ error: 'Could not complete the turn. Please retry.' });
   }
 });
 
-// Route for generating images
+// Route for on-demand AI image generation.
 app.post('/api/generate-image', async (req, res) => {
     try {
         const { prompt } = req.body;

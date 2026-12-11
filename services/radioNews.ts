@@ -28,3 +28,31 @@ export function recordRadioTurn(feed: RadioFeed, bulletin?: string): RadioFeed {
 export function getRadioReport(feed: RadioFeed, afterTurn: number): RadioReport | undefined {
     return feed.reports.filter(report => report.turn > afterTurn && feed.turn - report.turn >= REPORT_DELAY).at(-1);
 }
+
+// Keep the server turn number, even when the history window is truncated.
+export function restoreRadioFeed(
+    turn: number,
+    history: Array<{ turn: number; bulletin?: string | null }>,
+): RadioFeed {
+    const earliest = Math.max(1, turn - REPORT_MAX_AGE);
+    const sorted = history.filter(row => row.turn >= earliest && row.turn <= turn)
+        .sort((a, b) => a.turn - b.turn);
+    let feed = EMPTY_RADIO_FEED;
+    for (const row of sorted) {
+        feed = recordRadioTurn({ ...feed, turn: row.turn - 1 }, row.bulletin ?? undefined);
+    }
+    return { ...feed, turn };
+}
+
+export function readSavedRadioFeed(value: unknown): RadioFeed {
+    if (!value || typeof value !== 'object') return EMPTY_RADIO_FEED;
+    const { turn, reports } = value as Partial<RadioFeed>;
+    if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn < 0 || !Array.isArray(reports)) {
+        return EMPTY_RADIO_FEED;
+    }
+    return restoreRadioFeed(turn, reports.flatMap(report =>
+        report && Number.isSafeInteger(report.turn) && typeof report.text === 'string'
+            ? [{ turn: report.turn, bulletin: report.text }]
+            : [],
+    ));
+}

@@ -7,6 +7,7 @@
 // instead of being silently ignored. New code should prefer raw SQL via query()/transaction().
 
 const { Pool, types } = require('pg');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 const RESERVED_QUERY_KEYS = new Set(['select', 'order', 'limit', 'offset', 'on_conflict', 'columns']);
@@ -94,6 +95,7 @@ function parsePrefer(prefer) {
 class PgRest {
     constructor() {
         this.pool = null;
+        this.transactionClient = new AsyncLocalStorage();
         this.columns = new Map(); // table -> Map(column -> sql type)
         this.primaryKeys = new Map(); // table -> [column]
         this.functions = new Map(); // name -> { returnsSet, args: Map(name -> sql type) }
@@ -162,15 +164,17 @@ class PgRest {
     }
 
     async query(text, params = []) {
-        return this.pool.query(text, params);
+        return (this.transactionClient.getStore() || this.pool).query(text, params);
     }
 
     async transaction(fn) {
         const client = await this.pool.connect();
         try {
             await client.query('begin');
-            const result = await fn(client);
-            await client.query('commit');
+            const result = await this.transactionClient.run(client, () => fn(client));
+            const committed = await client.query('commit');
+            // Postgres reports ROLLBACK instead of throwing on COMMIT after a caught SQL error.
+            if (committed.command !== 'COMMIT') throw new Error('Database transaction rolled back');
             return result;
         } catch (error) {
             await client.query('rollback').catch(() => {});
@@ -185,7 +189,7 @@ class PgRest {
         try {
             const { text, values, shape } = this.buildStatement(path, { method, query: query || {}, body, prefer });
             if (!text) return { data: shape === 'rows' ? [] : null, error: null, status: 200, count: 0 };
-            const result = await this.pool.query(text, values);
+            const result = await this.query(text, values);
             if (shape === 'count') return { data: null, error: null, status: 200, count: Number(result.rows[0]?.count || 0) };
             if (shape === 'scalar') return { data: result.rows[0]?.result ?? null, error: null, status: 200, count: null };
             if (shape === 'rows') return { data: result.rows, error: null, status: 200, count: result.rowCount };

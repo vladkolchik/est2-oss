@@ -3,12 +3,14 @@ import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
 
 const require = createRequire(import.meta.url);
 const { PgRest } = require('../backend/pgRest.js');
 
 const ROOT_DIR = process.cwd();
 const BACKEND_DIR = path.join(ROOT_DIR, 'backend');
+const turnLatencies = [];
 
 function parseArgs(argv) {
   const out = {
@@ -16,7 +18,7 @@ function parseArgs(argv) {
     backendUrl: process.env.EVAL_BACKEND_URL || null,
     keepSession: false,
     maxWaitTurns: Number(process.env.EVAL_MAX_WAIT_TURNS || 8),
-    maxP95LatencyMs: Number(process.env.EVAL_MAX_P95_LATENCY_MS || 25000),
+    maxP95LatencyMs: Number(process.env.EVAL_MAX_P95_TURN_LATENCY_MS || process.env.EVAL_MAX_P95_LATENCY_MS || 25000),
     minRecallAtK: Number(process.env.EVAL_MIN_RECALL_AT_K || 0.67),
     maxConsistencyViolations: Number(process.env.EVAL_MAX_CONSISTENCY_VIOLATIONS || 0),
     maxEmptyRetrievalRate: Number(process.env.EVAL_MAX_EMPTY_RETRIEVAL_RATE || 0.6),
@@ -228,7 +230,8 @@ async function mintSession(baseUrl) {
 }
 
 async function postAction(baseUrl, sessionId, state, playerAction, mentions = []) {
-  return requestJson(`${baseUrl}/api/action`, {
+  const startedAt = performance.now();
+  const nextState = await requestJson(`${baseUrl}/api/action`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -240,6 +243,8 @@ async function postAction(baseUrl, sessionId, state, playerAction, mentions = []
       mentions,
     }),
   }, 90000);
+  turnLatencies.push(performance.now() - startedAt);
+  return nextState;
 }
 
 function percentile(values, p) {
@@ -337,13 +342,13 @@ async function scenarioMentionsRecall({ baseUrl, db, keepSession }) {
         limit: 4,
       }),
       dbGetJson(db, 'turn_artifacts', {
-        select: 'turn_id,retrieval_count,retrieval_sources,latency_ms,metadata',
+        select: 'turn_id,memory_ids,retrieval_count,latency_ms,metadata',
         session_id: `eq.${sessionId}`,
         order: 'turn_id.desc',
         limit: 4,
       }),
       dbGetJson(db, 'memory_items', {
-        select: 'memory_id,text_content,entity_ids,memory_type,pinned,importance',
+        select: 'memory_id,turn_id,text_content,entity_ids',
         session_id: `eq.${sessionId}`,
         order: 'memory_id.desc',
         limit: 200,
@@ -352,23 +357,22 @@ async function scenarioMentionsRecall({ baseUrl, db, keepSession }) {
 
     const dusty = (entities || []).find((e) => normalizeEntityKey(e.display_name) === normalizeEntityKey('Dusty Pete'));
     const latestTurn = (turns || [])[0] || null;
-    const latestArtifact = (artifacts || [])[0] || null;
-    const retrievalSources = latestArtifact?.retrieval_sources && typeof latestArtifact.retrieval_sources === 'object'
-      ? latestArtifact.retrieval_sources
-      : {};
+    const setupTurn = (turns || []).find((row) => row.player_action?.startsWith('I give @Dusty Pete purified water'));
+    const latestArtifact = (artifacts || []).find((row) => String(row.turn_id) === String(latestTurn?.turn_id));
 
     const mentionContract = Array.isArray(latestTurn?.mentions)
       && latestTurn.mentions.some((m) => normalizeEntityKey(m) === normalizeEntityKey('Dusty Pete'));
 
-    const mentionRecallHit = Number(retrievalSources.mention_memory || 0) > 0 || Number(retrievalSources.world_hybrid || 0) > 0;
-    const waterMemoryExists = (memories || []).some((row) => {
-      const text = String(row?.text_content || '').toLowerCase();
-      if (!text.includes('purified water')) return false;
-      if (!dusty?.entity_id) return false;
-      return Array.isArray(row.entity_ids) && row.entity_ids.some((id) => String(id) === String(dusty.entity_id));
-    });
-
-    const pass = mentionContract && mentionRecallHit && waterMemoryExists;
+    const expectedMemoryIds = (memories || []).filter((row) => (
+      setupTurn && String(row.turn_id) === String(setupTurn.turn_id)
+        && row.text_content?.startsWith('Player action: I give @Dusty Pete purified water')
+        && dusty?.entity_id != null
+        && Array.isArray(row.entity_ids) && row.entity_ids.some((id) => String(id) === String(dusty.entity_id))
+    )).map((row) => String(row.memory_id));
+    const includedMemoryIds = (latestArtifact?.memory_ids || []).map(String);
+    const recalled = expectedMemoryIds.filter((id) => includedMemoryIds.includes(id));
+    const recallAtK = expectedMemoryIds.length ? recalled.length / expectedMemoryIds.length : 0;
+    const pass = mentionContract && recallAtK === 1;
     return {
       name,
       metricGroup: 'memory',
@@ -376,10 +380,11 @@ async function scenarioMentionsRecall({ baseUrl, db, keepSession }) {
       sessionId,
       checks: {
         mentionContract,
-        mentionRecallHit,
-        waterMemoryExists,
+        expectedMemoryIds,
+        includedMemoryIds,
+        recalledMemoryIds: recalled,
       },
-      recallHit: mentionRecallHit ? 1 : 0,
+      recallAtK,
       artifacts: artifacts || [],
     };
   } finally {
@@ -449,8 +454,12 @@ async function scenarioDebtDue({ baseUrl, db, maxWaitTurns, keepSession }) {
     ]);
 
     const debtCreated = (debtEvents || []).length > 0;
-    const debtTriggered = (debtEvents || []).some((row) => extractPayloadStatus(row) === 'triggered');
-    const surfacedInContext = (artifacts || []).some((row) => Number(row?.metadata?.dueConsequences || 0) > 0);
+    const triggeredEvents = (debtEvents || []).filter((row) => extractPayloadStatus(row) === 'triggered');
+    const debtTriggered = triggeredEvents.length > 0;
+    const surfacedInContext = triggeredEvents.some((event) => (artifacts || []).some((row) => (
+      Array.isArray(row?.metadata?.dueConsequenceIds)
+        && row.metadata.dueConsequenceIds.some((id) => String(id) === String(event.event_id))
+    )));
 
     return {
       name,
@@ -462,7 +471,6 @@ async function scenarioDebtDue({ baseUrl, db, maxWaitTurns, keepSession }) {
         debtTriggered,
         surfacedInContext,
       },
-      recallHit: surfacedInContext ? 1 : 0,
       artifacts: artifacts || [],
     };
   } finally {
@@ -539,9 +547,13 @@ async function scenarioRevenge({ baseUrl, db, maxWaitTurns, keepSession }) {
     ]);
 
     const revengeCreated = (revengeEvents || []).length > 0;
-    const revengeTriggered = (revengeEvents || []).some((row) => extractPayloadStatus(row) === 'triggered');
+    const triggeredEvents = (revengeEvents || []).filter((row) => extractPayloadStatus(row) === 'triggered');
+    const revengeTriggered = triggeredEvents.length > 0;
     const hostileRelation = (relationRows || []).some((row) => Number(row.weight) <= -0.35);
-    const surfacedInContext = (artifacts || []).some((row) => Number(row?.metadata?.dueConsequences || 0) > 0);
+    const surfacedInContext = triggeredEvents.some((event) => (artifacts || []).some((row) => (
+      Array.isArray(row?.metadata?.dueConsequenceIds)
+        && row.metadata.dueConsequenceIds.some((id) => String(id) === String(event.event_id))
+    )));
 
     return {
       name,
@@ -554,7 +566,6 @@ async function scenarioRevenge({ baseUrl, db, maxWaitTurns, keepSession }) {
         hostileRelation,
         surfacedInContext,
       },
-      recallHit: surfacedInContext ? 1 : 0,
       artifacts: artifacts || [],
     };
   } finally {
@@ -570,7 +581,6 @@ function skippedGraphScenario(name) {
     skipped: true,
     sessionId: null,
     checks: { skipped: true },
-    recallHit: 0,
     artifacts: [],
     graphSignal: {
       eligible: false,
@@ -655,7 +665,6 @@ async function scenarioComplexHistoryChain({ baseUrl, db, keepSession, graphEnab
         used: graphMeta.used,
         causalCoverage,
       },
-      recallHit: 0,
       artifacts: artifacts || [],
       graphSignal: {
         eligible: graphMeta.eligible,
@@ -753,7 +762,6 @@ async function scenarioFactionArcSummary({ baseUrl, db, keepSession, graphEnable
         freshSummary,
         used: graphMeta.used,
       },
-      recallHit: 0,
       artifacts: artifacts || [],
       graphSignal: {
         eligible: graphMeta.eligible,
@@ -841,7 +849,6 @@ async function scenarioTimeoutFallback({ baseUrl, db, keepSession, graphEnabled 
         timeoutObserved,
         safeFallback,
       },
-      recallHit: 0,
       artifacts: artifacts || [],
       graphSignal: {
         eligible: representative.eligible,
@@ -1022,20 +1029,22 @@ async function run() {
     }
 
     const allArtifacts = scenarios.flatMap((s) => Array.isArray(s.artifacts) ? s.artifacts : []);
-    const latencies = allArtifacts
-      .map((x) => Number(x?.latency_ms))
+    const contextLatencies = allArtifacts
+      .filter((x) => x?.latency_ms != null)
+      .map((x) => Number(x.latency_ms))
       .filter((x) => Number.isFinite(x) && x >= 0);
     const retrievalCounts = allArtifacts
       .map((x) => Number(x?.retrieval_count))
       .filter((x) => Number.isFinite(x) && x >= 0);
 
-    const p95LatencyMs = percentile(latencies, 0.95);
+    const p95LatencyMs = percentile(turnLatencies, 0.95);
+    const p95ContextLatencyMs = contextLatencies.length ? percentile(contextLatencies, 0.95) : null;
     const emptyRetrievalRate = retrievalCounts.length
       ? retrievalCounts.filter((x) => x === 0).length / retrievalCounts.length
       : 1;
-    const memoryScenarios = scenarios.filter((s) => s.metricGroup !== 'graph');
+    const memoryScenarios = scenarios.filter((s) => Number.isFinite(s.recallAtK));
     const recallAtK = memoryScenarios.length
-      ? memoryScenarios.reduce((acc, s) => acc + Number(s.recallHit || 0), 0) / memoryScenarios.length
+      ? memoryScenarios.reduce((acc, s) => acc + s.recallAtK, 0) / memoryScenarios.length
       : 0;
 
     const graphScenarios = scenarios
@@ -1063,8 +1072,9 @@ async function run() {
         failures.push(`Scenario failed: ${scenario.name}`);
       }
     }
+    if (!turnLatencies.length) failures.push('No successful turn latency samples.');
     if (p95LatencyMs > args.maxP95LatencyMs) {
-      failures.push(`p95 latency ${Math.round(p95LatencyMs)}ms exceeds SLO ${args.maxP95LatencyMs}ms`);
+      failures.push(`p95 full turn latency ${Math.round(p95LatencyMs)}ms exceeds SLO ${args.maxP95LatencyMs}ms`);
     }
     if (recallAtK < args.minRecallAtK) {
       failures.push(`memory_recall@k ${recallAtK.toFixed(3)} below SLO ${args.minRecallAtK.toFixed(3)}`);
@@ -1103,7 +1113,9 @@ async function run() {
       })),
       metrics: {
         memory_recall_at_k: Number(recallAtK.toFixed(3)),
-        p95_latency_ms: Math.round(p95LatencyMs),
+        p95_turn_latency_ms: Math.round(p95LatencyMs),
+        p95_context_latency_ms: p95ContextLatencyMs == null ? null : Math.round(p95ContextLatencyMs),
+        turn_latency_samples: turnLatencies.length,
         consistency_violations: consistency.count,
         empty_retrieval_rate: Number(emptyRetrievalRate.toFixed(3)),
         graph_used_rate_on_complex_queries: Number(graphUsedRate.toFixed(3)),
@@ -1112,7 +1124,7 @@ async function run() {
         graph_context_non_empty_rate: Number(graphContextNonEmptyRate.toFixed(3)),
       },
       slo: {
-        max_p95_latency_ms: args.maxP95LatencyMs,
+        max_p95_turn_latency_ms: args.maxP95LatencyMs,
         min_memory_recall_at_k: Number(args.minRecallAtK.toFixed(3)),
         max_consistency_violations: args.maxConsistencyViolations,
         max_empty_retrieval_rate: Number(args.maxEmptyRetrievalRate.toFixed(3)),

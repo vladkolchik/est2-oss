@@ -124,7 +124,9 @@ class ContextBuilder {
                 createdAt: row?.created_at || null
             });
         }
-        for (const text of mentionMemories || []) ingest(text, 0.7, 'mention_memory');
+        for (const row of mentionMemories || []) {
+            ingest(row.text, 0.7, 'mention_memory', { memoryId: row.memoryId });
+        }
 
         return Array.from(merged.values())
             .sort((a, b) => b.score - a.score)
@@ -214,7 +216,7 @@ class ContextBuilder {
             const [staticCtx, hybridRows, mentionMemoryRows, turnNo] = await Promise.all([
                 staticPromise,
                 supabaseWorldService.fetchHybridMemoryRows(sessionId, playerAction, 10),
-                supabaseWorldService.getMentionMemoryTexts(sessionId, mentionEntityIds, Math.max(4, mentionEntityIds.length * 2)),
+                supabaseWorldService.getMentionMemoryTexts(sessionId, mentionEntityIds, Math.max(4, mentionEntityIds.length * 2), { includeIds: true }),
                 supabaseWorldService.getLatestTurnNo(sessionId)
             ]);
 
@@ -229,7 +231,8 @@ class ContextBuilder {
                 sessionId,
                 currentTurnNo,
                 currentState?.location?.name || null,
-                mentionEntityIds
+                mentionEntityIds,
+                { includeIds: true }
             );
 
             const graphEnabled = supabaseWorldService.isGraphRagEnabled();
@@ -316,7 +319,7 @@ class ContextBuilder {
             ...(deterministic.stateFacts || []).map((x) => `[state] ${x}`),
             ...(deterministic.recentEvents || []).map((x) => `[event] ${x}`)
         ], sectionBudgets.deterministic.maxItems, sectionBudgets.deterministic.maxChars);
-        const consequenceLines = this.trimSection(dueConsequences, sectionBudgets.consequences.maxItems, sectionBudgets.consequences.maxChars);
+        const consequenceLines = this.trimSection(dueConsequences.map((row) => row.text), sectionBudgets.consequences.maxItems, sectionBudgets.consequences.maxChars);
         const memoryLines = this.trimSection(
             fusedMemories.map((m) => `${m.text} {score=${m.score.toFixed(3)} src=${Array.from(m.sources).join('+')}}`),
             sectionBudgets.memories.maxItems,
@@ -352,8 +355,10 @@ class ContextBuilder {
         }
 
         const latencyMs = Date.now() - startedAt;
-        const memoryIds = fusedMemories.map((m) => m.memoryId).filter(Boolean);
-        const retrievalSources = fusedMemories.reduce((acc, m) => {
+        // trimSection keeps a contiguous prefix of these non-empty rendered lines.
+        const includedMemories = fusedMemories.slice(0, memoryLines.length);
+        const memoryIds = includedMemories.map((m) => m.memoryId).filter(Boolean);
+        const retrievalSources = includedMemories.reduce((acc, m) => {
             for (const src of m.sources) acc[src] = (acc[src] || 0) + 1;
             return acc;
         }, {});
@@ -367,7 +372,7 @@ class ContextBuilder {
             artifacts: {
                 mode,
                 latencyMs,
-                retrievalCount: fusedMemories.length + (graphRagMeta.used ? graphLines.length : 0),
+                retrievalCount: includedMemories.length + (graphRagMeta.used ? graphLines.length : 0),
                 memoryIds: memoryIds.slice(0, 30),
                 retrievalSources,
                 sectionBudgets,
@@ -375,6 +380,7 @@ class ContextBuilder {
                     usedStaticCache,
                     mentionCount: mentionLines.length,
                     dueConsequences: consequenceLines.length,
+                    dueConsequenceIds: dueConsequences.slice(0, consequenceLines.length).map((row) => row.eventId),
                     currentTurnNo,
                     graph_rag: graphRagMeta
                 }

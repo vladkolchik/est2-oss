@@ -1,4 +1,5 @@
 import type { GameState, GameTurnUpdate, StoryEntry } from '../types';
+import type { RadioFeed } from './radioNews';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || (import.meta.env.PROD ? '' : 'http://localhost:3001');
 
@@ -34,6 +35,7 @@ interface LocalSave {
     story: StoryEntry[];
     sessionId: string | null;
     audio?: SaveAudioSettings;
+    radioFeed?: RadioFeed;
 }
 
 export function hasLocalSave(): boolean {
@@ -89,6 +91,7 @@ export interface SessionSummary {
 export interface SessionSnapshot {
     sessionId: string;
     turns: Array<{ turn_no: number; player_action: string; gm_description: string | null }>;
+    radioHistory?: Array<{ turn: number; bulletin?: string }>;
     lastTurn: {
         turnNo: number;
         currentState: Partial<GameState>;

@@ -22,7 +22,16 @@ export async function clearSession(sessionId?: string): Promise<void> {
     }
 }
 
-export async function getNextGameState(currentState: GameState, playerAction: string, mentions: string[] = []): Promise<GameTurnUpdate> {
+export function createTurnRequestId(): string {
+    // getRandomValues is also available on local HTTP deployments.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+export async function getNextGameState(currentState: GameState, playerAction: string, mentions: string[] = [], requestId = createTurnRequestId()): Promise<GameTurnUpdate> {
     try {
         const sid = getActiveSessionId();
         const normalizedMentions = Array.from(
@@ -33,7 +42,7 @@ export async function getNextGameState(currentState: GameState, playerAction: st
             )
         ).slice(0, 12);
 
-        const response = await fetch(`${BACKEND_URL}/api/action`, {
+        const request = () => fetch(`${BACKEND_URL}/api/action`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -43,10 +52,17 @@ export async function getNextGameState(currentState: GameState, playerAction: st
             body: JSON.stringify({
                 currentState: sid ? { ...currentState, sessionId: sid } : currentState,
                 playerAction,
-                mentions: normalizedMentions
+                mentions: normalizedMentions,
+                requestId
             }),
         });
 
+        // A dropped connection does not tell us whether the server committed.
+        // Retry the identical request once; persisted turns replay their result.
+        const response = await request().catch((error) => {
+            if (!(error instanceof TypeError)) throw error;
+            return request();
+        });
         if (!response.ok) {
             const errorData = await response.json().catch(() => ({}));
             console.error('Backend error:', errorData);

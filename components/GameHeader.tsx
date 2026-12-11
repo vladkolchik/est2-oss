@@ -25,6 +25,7 @@ interface GameHeaderProps {
   // Radio wiring
   onRadioPlayingChange?: (isPlaying: boolean) => void;
   radioFeed: RadioFeed;
+  radioEpoch: number;
   isTurnPending: boolean;
 }
 
@@ -43,7 +44,7 @@ const UnmuteIcon = () => (
 );
 
 
-const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onToggleMute, onSaveGame, saveMessage, onOpenMap, onOpenApiKeys, isImageGenEnabled, onToggleImageGen, imageMode, onToggleImageMode, narratorText, narratorSequence, narratorSequenceId, onRadioPlayingChange, radioFeed, isTurnPending }) => {
+const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onToggleMute, onSaveGame, saveMessage, onOpenMap, onOpenApiKeys, isImageGenEnabled, onToggleImageGen, imageMode, onToggleImageMode, narratorText, narratorSequence, narratorSequenceId, onRadioPlayingChange, radioFeed, radioEpoch, isTurnPending }) => {
   const [isNarratorEnabled, setIsNarratorEnabled] = useState(false);
   const [isNarratorSpeaking, setIsNarratorSpeaking] = useState(false);
   // Sound dropdown state
@@ -202,6 +203,7 @@ const GameHeader: React.FC<GameHeaderProps> = ({ title, location, isMuted, onTog
                 sequenceId={narratorSequenceId}
             />
             <RadioControls
+                key={radioEpoch}
                 isMutedGlobal={isMuted}
                 onRadioPlayingChange={onRadioPlayingChange}
                 feed={radioFeed}
