@@ -15,10 +15,11 @@
     "test:release-gate": "node tests/release-gate.mjs"
   },
   "dependencies": {
+    "@fontsource/anton": "^5.3.1",
+    "google-auth-library": "^9.14.2",
     "howler": "^2.2.4",
     "react": "^19.1.1",
-    "react-dom": "^19.1.1",
-    "google-auth-library": "^9.14.2"
+    "react-dom": "^19.1.1"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

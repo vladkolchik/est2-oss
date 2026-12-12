@@ -38,6 +38,7 @@ const SessionBrowser: React.FC<SessionBrowserProps> = ({ onContinue, disabled })
 
     const loadSessions = useCallback(async () => {
         setIsLoading(true);
+        setUnavailable(false);
         setError(null);
         try {
             const list = await listSessions();
@@ -49,7 +50,7 @@ const SessionBrowser: React.FC<SessionBrowserProps> = ({ onContinue, disabled })
                 setSessions(null);
                 setError('Access denied. Check the access code.');
             } else if (e instanceof SessionApiError && (e.status === 503 || e.status === 0)) {
-                // Backend unreachable or cloud sessions not configured — hide quietly
+                // Keep Refresh available in case of transient failure.
                 setUnavailable(true);
             } else {
                 setError((e as Error).message);
@@ -99,89 +100,46 @@ const SessionBrowser: React.FC<SessionBrowserProps> = ({ onContinue, disabled })
         }
     };
 
-    if (unavailable) return null;
-
     return (
-        <div className="mt-8 w-full max-w-2xl border-2 border-[#15ff00]/50 bg-black/50 p-4 text-[#15ff00]">
-            <div className="flex justify-between items-baseline mb-3">
-                <h2 className="text-2xl text-glow">CLOUD SESSIONS</h2>
-                {hasKey && (
-                    <button
-                        onClick={() => { soundService.playUi('ui_click'); loadSessions(); }}
-                        disabled={isLoading}
-                        className="text-sm px-2 py-0.5 border border-[#15ff00]/50 hover:bg-[#15ff00]/10 disabled:opacity-50"
-                    >
-                        {isLoading ? 'SCANNING…' : 'REFRESH'}
-                    </button>
-                )}
-            </div>
-
+        <div className="session-panel">
+            {unavailable && <p role="status">Cloud sessions are unavailable. Check the server connection or try again.</p>}
+            {hasKey && (
+                <button className="tool" onClick={loadSessions} disabled={disabled || isLoading}>
+                    {isLoading ? 'Scanning…' : 'Refresh'}
+                </button>
+            )}
             {!hasKey ? (
-                <form onSubmit={handleConnect} className="flex items-center gap-2 text-lg">
-                    <span className="text-glow">&gt;</span>
-                    <input
-                        type="password"
-                        value={keyInput}
-                        onChange={(e) => setKeyInput(e.target.value)}
-                        placeholder="Enter access code..."
-                        className="flex-grow bg-transparent border-b border-[#15ff00]/50 focus:outline-none focus:border-[#15ff00] text-[#15ff00] placeholder-[#15ff00]/40"
-                        aria-label="Access code"
-                    />
-                    <button
-                        type="submit"
-                        className="px-3 py-1 border border-[#15ff00]/70 hover:bg-green-900/50 transition-colors"
-                    >
-                        CONNECT
-                    </button>
+                <form onSubmit={handleConnect}>
+                    <label htmlFor="access-code">Cloud access code</label>
+                    <div className="in-line">
+                        <input id="access-code" type="password" autoComplete="off" value={keyInput}
+                            onChange={e => setKeyInput(e.target.value)} />
+                        <button className="tool" type="submit" disabled={!keyInput.trim()}>Connect</button>
+                    </div>
                 </form>
-            ) : isLoading && sessions === null ? (
-                <p className="opacity-70 animate-pulse">Contacting RobCo mainframe...</p>
-            ) : sessions && sessions.length > 0 ? (
-                <ul className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                    {sessions.map((session) => (
-                        <li key={session.sessionId} className="border border-[#15ff00]/30 p-2 flex items-center gap-3">
-                            <div className="flex-grow min-w-0">
-                                <p className={`font-bold truncate ${session.isDead ? 'text-red-400' : 'text-glow'}`}>
-                                    {sessionLabel(session)} {session.isDead && <span className="text-sm">[DECEASED]</span>}
-                                </p>
-                                <p className="text-sm opacity-70 truncate">
-                                    {session.level ? `LVL ${session.level} · ` : ''}
-                                    {session.location ? `${session.location} · ` : ''}
-                                    {session.turnCount} turns · {formatDate(session.lastPlayedAt)}
-                                </p>
+            ) : sessions?.length ? (
+                <ul>
+                    {sessions.map(session => (
+                        <li key={session.sessionId}>
+                            <strong>{sessionLabel(session)} {session.isDead && '[DECEASED]'}</strong>
+                            <p>{session.level ? `Lv. ${session.level} · ` : ''}
+                                {session.location ? `${session.location} · ` : ''}
+                                {session.turnCount} turns · {formatDate(session.lastPlayedAt)}</p>
+                            <div className="in-line">
+                                <button
+                                    onMouseEnter={() => soundService.playUi('ui_menu_focus')}
+                                    onClick={() => { soundService.playUi('ui_menu_ok'); onContinue(session.sessionId); }}
+                                    disabled={disabled || isLoading}
+                                    className="tool primary"
+                                >Continue</button>
+                                <button onClick={() => handleRename(session)} disabled={disabled || isLoading} className="tool">Rename</button>
+                                <button onClick={() => handleDelete(session)} disabled={disabled || isLoading} className="tool">Delete</button>
                             </div>
-                            <button
-                                onMouseEnter={() => soundService.playUi('ui_menu_focus')}
-                                onClick={() => { soundService.playUi('ui_menu_ok'); onContinue(session.sessionId); }}
-                                disabled={disabled}
-                                className="px-3 py-1 border border-[#15ff00]/70 hover:bg-green-900/50 transition-colors text-glow disabled:opacity-50 shrink-0"
-                            >
-                                CONTINUE
-                            </button>
-                            <button
-                                onClick={() => handleRename(session)}
-                                disabled={disabled}
-                                className="px-2 py-1 border border-[#15ff00]/40 hover:bg-[#15ff00]/10 transition-colors text-sm disabled:opacity-50 shrink-0"
-                                title="Rename session"
-                            >
-                                REN
-                            </button>
-                            <button
-                                onClick={() => handleDelete(session)}
-                                disabled={disabled}
-                                className="px-2 py-1 border border-red-500/50 text-red-400 hover:bg-red-900/30 transition-colors text-sm disabled:opacity-50 shrink-0"
-                                title="Delete session permanently"
-                            >
-                                DEL
-                            </button>
                         </li>
                     ))}
                 </ul>
-            ) : (
-                <p className="opacity-70">No sessions recorded in the mainframe yet.</p>
-            )}
-
-            {error && <p className="mt-2 text-red-500 text-sm">{error}</p>}
+            ) : !isLoading && !unavailable && !error && <p>No cloud sessions yet.</p>}
+            {error && <p className="menu-error" role="alert">{error}</p>}
         </div>
     );
 };

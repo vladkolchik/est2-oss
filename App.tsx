@@ -7,7 +7,10 @@ import { adoptSessionId, fetchSessionSnapshot, getActiveSessionId, hasLocalSave,
 import { parseDescriptionEntries, applyGameUpdate } from './services/gameStateUtils';
 import { extractMentionsFromText } from './services/mentions';
 import { EMPTY_RADIO_FEED, readSavedRadioFeed, recordRadioTurn, restoreRadioFeed } from './services/radioNews';
-import SessionBrowser from './components/SessionBrowser';
+import MainMenu from './components/MainMenu';
+import { loadEditor, saveEditor, type Editor } from './services/characterDraft';
+import '@fontsource/anton/latin-400.css';
+import './components/onboarding.css';
 import { renderScene } from './services/sceneRenderer';
 import { getCachedDescriptor, cacheDescriptor, clearSceneCache } from './services/sceneCache';
 import { INITIAL_GAME_STATE, GAME_TITLE, AMBIENT_SOUNDS } from './constants';
@@ -28,7 +31,7 @@ import ActionButtons from './components/ActionButtons';
 import MapModal from './components/MapModal';
 import ImageViewer from './components/ImageViewer';
 import ApiKeysModal from './components/ApiKeysModal';
-import { ByokError, fetchByokStatus, providerLabel, type ByokProvider, type ByokWarning } from './services/byokService';
+import { ByokError, fetchByokStatus, getByokKeys, providerLabel, type ByokProvider, type ByokWarning } from './services/byokService';
 import { ttsService } from './services/ttsService';
 import { soundService } from './services/soundService';
 
@@ -63,6 +66,12 @@ const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [isStarted, setIsStarted] = useState<boolean>(false);
   const [isCreatingCharacter, setIsCreatingCharacter] = useState<boolean>(false);
+  const [editor, setEditor] = useState(loadEditor);
+  const [needsKey, setNeedsKey] = useState(false);
+  const updateEditor = (next: Editor) => {
+    setEditor(next);
+    saveEditor(next);
+  };
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [menuVolume, setMenuVolume] = useState(() => {
     try {
@@ -316,10 +325,17 @@ const App: React.FC = () => {
     });
   }, [handleImageGeneration]);
 
+  const refreshKeys = useCallback(() => {
+    fetchByokStatus().then(status => {
+      const keys = getByokKeys();
+      setNeedsKey(!!status?.required && !keys.openrouter && !keys.deepseek && !keys.gemini);
+    });
+  }, []);
+
   // Prime the BYOK status cache (lets TTS skip voices without a usable key) and surface
   // non-fatal key problems the backend reports, such as a rejected OpenAI key.
   useEffect(() => {
-    fetchByokStatus();
+    refreshKeys();
     const onWarning = (e: Event) => {
       const warnings = (e as CustomEvent).detail as ByokWarning[];
       const problem = warnings.find(w => w.code === 'byok_key_invalid' || w.code === 'byok_no_credits');
@@ -331,7 +347,7 @@ const App: React.FC = () => {
     };
     window.addEventListener('byok-warning', onWarning);
     return () => window.removeEventListener('byok-warning', onWarning);
-  }, []);
+  }, [refreshKeys]);
 
   const openApiKeys = useCallback((provider: ByokProvider | null = null, message: string | null = null) => {
     setApiKeysModal({ open: true, provider, message });
@@ -340,8 +356,8 @@ const App: React.FC = () => {
   const closeApiKeys = useCallback(() => {
     setApiKeysModal({ open: false });
     setByokWarning(null);
-    fetchByokStatus();
-  }, []);
+    refreshKeys();
+  }, [refreshKeys]);
 
   // Restore a session recorded in the cloud (Supabase turns log): rebuild the
   // story from turn history and the game state from the last turn's pair.
@@ -438,6 +454,8 @@ const App: React.FC = () => {
             : "The game begins. Generate the starting scenario for a lone wanderer in the Mojave desert, and create a starting quest to find out who they are.";
         const initialState = await getNextGameState(baseState, openingAction);
         processGameUpdate(initialState);
+        saveEditor(null);
+        setEditor(loadEditor());
         setIsStarted(true);
         setIsCreatingCharacter(false);
     } catch (e) {
@@ -575,6 +593,7 @@ const App: React.FC = () => {
 
   const handleNewGameClick = () => {
     setError(null);
+    soundService.playUi('ui_menu_ok');
     setIsCreatingCharacter(true);
   };
   
@@ -606,80 +625,35 @@ const App: React.FC = () => {
   ) : null;
 
   if (!isStarted) {
-      if (isCreatingCharacter) {
-          return (
-              <>
-                  <CharacterCreation
-                      onConfirm={startGame}
-                      onCancel={() => setIsCreatingCharacter(false)}
-                      disabled={isLoading}
-                  />
-                  {error && <p className="fixed bottom-4 left-1/2 -translate-x-1/2 text-red-500 bg-black/80 px-3 py-1">{error}</p>}
-                  {apiKeysModalEl}
-              </>
-          );
-      }
       return (
-          <div className="w-full min-h-screen flex flex-col items-center justify-center bg-black p-4">
-              {/* ambience handled by howler.js */}
-              <h1 className="text-6xl text-glow mb-4">{GAME_TITLE}</h1>
-              <p className="text-xl mb-8">LLM powered</p>
-              <div className="flex flex-col sm:flex-row gap-4">
-                <button 
-                    onClick={handleNewGameClick}
-                    disabled={isLoading}
-                    className="px-8 py-4 bg-green-900/50 border-2 border-[#15ff00] text-[#15ff00] text-2xl hover:bg-green-800/50 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed text-glow"
-                >
-                    NEW GAME
-                </button>
-                {saveFileExists && (
-                    <button
-                        onClick={handleLoadGame}
-                        disabled={isLoading}
-                        className="px-8 py-4 bg-black/50 border-2 border-[#15ff00]/70 text-[#15ff00] text-2xl hover:bg-green-900/50 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed text-glow"
-                    >
-                        LOAD LAST SAVE
-                    </button>
-                )}
-                <button
-                    onClick={() => { soundService.playUi('ui_menu_ok'); openApiKeys(); }}
-                    className="px-8 py-4 bg-black/50 border-2 border-[#15ff00]/50 text-[#15ff00] text-2xl hover:bg-green-900/50 transition-all duration-300 text-glow"
-                >
-                    API KEYS
-                </button>
-              </div>
-              <div className="mt-6 flex w-full max-w-sm items-center gap-3">
-                <div className="min-w-0 flex-1">
-                  <label htmlFor="menu-volume" className="flex justify-between gap-2 text-sm">
-                    Menu volume
-                    <span aria-hidden="true">{Math.round(menuVolume * 100)}%</span>
-                  </label>
-                  <input
-                    id="menu-volume"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={menuVolume}
-                    aria-valuetext={`${Math.round(menuVolume * 100)}%`}
-                    onChange={event => setMenuVolume(event.currentTarget.valueAsNumber)}
-                    className="sound-vol w-full bg-transparent cursor-pointer"
+          <>
+              {isCreatingCharacter ? (
+                  <CharacterCreation
+                      editor={editor}
+                      onChange={updateEditor}
+                      onConfirm={startGame}
+                      onCancel={() => { setError(null); setIsCreatingCharacter(false); }}
+                      disabled={isLoading}
+                      error={error}
                   />
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsMenuMusicMuted(muted => !muted)}
-                  className={`shrink-0 rounded border px-3 py-1 text-sm ${isMenuMusicMuted
-                    ? 'border-red-500/60 text-red-400'
-                    : 'border-[#15ff00]/60 text-[#15ff00]'}`}
-                >
-                  {isMenuMusicMuted ? 'Unmute music' : 'Mute music'}
-                </button>
-              </div>
-              <SessionBrowser onContinue={handleContinueSession} disabled={isLoading} />
-              {error && <p className="mt-4 text-red-500">{error}</p>}
+              ) : (
+                  <MainMenu
+                      onNew={handleNewGameClick}
+                      onLoad={handleLoadGame}
+                      onContinue={handleContinueSession}
+                      onKeys={() => { soundService.playUi('ui_menu_ok'); openApiKeys(); }}
+                      needsKey={needsKey}
+                      volume={menuVolume}
+                      muted={isMenuMusicMuted}
+                      onVolume={setMenuVolume}
+                      onMute={() => setIsMenuMusicMuted(muted => !muted)}
+                      disabled={isLoading}
+                      error={error}
+                      hasDraft={Object.keys(editor.drafts).length > 0}
+                  />
+              )}
               {apiKeysModalEl}
-          </div>
+          </>
       );
   }
 
