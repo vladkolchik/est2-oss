@@ -1,47 +1,47 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useState } from 'react';
 import type { StoryEntry } from '../types';
+import { FieldDialog, Search } from './FieldGuide';
+import { Icon } from './MenuIcon';
 
-interface StoryDisplayProps {
-  storyHistory: StoryEntry[];
-}
-
-const StoryDisplay: React.FC<StoryDisplayProps> = ({ storyHistory }) => {
-    const endOfMessagesRef = useRef<HTMLDivElement>(null);
-
-    useEffect(() => {
-        endOfMessagesRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }, [storyHistory]);
-
-    return (
-        <div className="flex-grow border-2 border-[#15ff00]/50 p-4 bg-black/50 overflow-y-auto h-[524px] md:h-[250px] text-[19px] leading-relaxed">
-            {/* Story Content */}
-            {storyHistory.map((entry, index) => {
-                if (entry.type === 'action') {
-                    return (
-                        <p key={index} className="text-[#15ff00]/70">
-                            <span className="text-glow">&gt; </span>{entry.text}
-                        </p>
-                    );
-                }
-                if (entry.type === 'error') {
-                    return (
-                         <p key={index} className="text-red-500">{entry.text}</p>
-                    );
-                }
-                if (entry.type === 'dialogue') {
-                    return (
-                        <div key={index} className="mb-3">
-                            <span className="text-[#15ff00] font-semibold">{entry.speaker}</span>
-                            <div className="pl-4 border-l border-[#15ff00]/40 mt-1">“{entry.text}”</div>
-                        </div>
-                    );
-                }
-                // narrative
-                return <p key={index} className="mb-4">{entry.text}</p>;
-            })}
-            <div ref={endOfMessagesRef} />
-        </div>
-    );
+const Entry: React.FC<{ entry: StoryEntry }> = ({ entry }) => {
+  if (entry.type === 'action') return <p className="player-line"><Icon name="arrow" />{entry.text}</p>;
+  if (entry.type === 'error') return <p className="warning">{entry.text}</p>;
+  if (entry.type === 'dialogue') return (
+    <blockquote><strong>{entry.speaker}</strong>“{entry.text}”</blockquote>
+  );
+  return <p>{entry.text}</p>;
 };
 
-export default StoryDisplay;
+export default function StoryDisplay({ storyHistory, error }: { storyHistory: StoryEntry[]; error: string | null }) {
+  const [archive, setArchive] = useState(false);
+  const [query, setQuery] = useState('');
+  let start = storyHistory.length - 1;
+  while (start > 0 && storyHistory[start].type !== 'action') start--;
+  const latest = storyHistory.slice(Math.max(start, 0)).filter(e => e.type !== 'error');
+  const log = archive ? storyHistory.filter(entry => {
+    const text = entry.type === 'dialogue' ? entry.speaker + ' ' + entry.text : entry.text;
+    return text.toLowerCase().includes(query.trim().toLowerCase());
+  }) : [];
+
+  return (
+    <article className="prose">
+      <div className="story-bar">
+        <h3 className="eyebrow">Current scene</h3>
+        <button onClick={() => setArchive(true)}><Icon name="book" />Story history</button>
+      </div>
+      <div aria-live="polite">
+        {latest.map((entry, i) => <Entry key={start + i} entry={entry} />)}
+        {!latest.length && !error && <p>Choose your next move or describe it in your own words.</p>}
+      </div>
+      {archive && <FieldDialog title="Story history" onClose={() => { setArchive(false); setQuery(''); }}>
+        <div className="field-inner">
+          <Search label="Search dialogue, names and actions" value={query} onChange={setQuery} />
+          <div className="prose history">
+            {log.map((entry, i) => <Entry key={i} entry={entry} />)}
+            {!log.length && <p>No matching entries.</p>}
+          </div>
+        </div>
+      </FieldDialog>}
+    </article>
+  );
+}

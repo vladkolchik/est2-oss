@@ -11,6 +11,9 @@ import MainMenu from './components/MainMenu';
 import { loadEditor, saveEditor, type Editor } from './services/characterDraft';
 import '@fontsource/anton/latin-400.css';
 import './components/onboarding.css';
+import './components/game.css';
+import { Icon } from './components/MenuIcon';
+import { FieldDialog } from './components/FieldGuide';
 import { renderScene } from './services/sceneRenderer';
 import { getCachedDescriptor, cacheDescriptor, clearSceneCache } from './services/sceneCache';
 import { INITIAL_GAME_STATE, GAME_TITLE, AMBIENT_SOUNDS } from './constants';
@@ -83,6 +86,9 @@ const App: React.FC = () => {
   const [isMenuMusicMuted, setIsMenuMusicMuted] = useState(() => {
     try { return localStorage.getItem(MENU_MUSIC_MUTED_KEY) === 'true'; } catch { return false; }
   });
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [trackedName, setTrackedName] = useState<string | null>(null);
+  const imageEpoch = useRef(0);
   const [isQuestLogOpen, setIsQuestLogOpen] = useState<boolean>(false);
   const [inventoryModal, setInventoryModal] = useState<{ open: boolean; itemName?: string }>({ open: false });
   const [isLevelUpOpen, setIsLevelUpOpen] = useState<boolean>(false);
@@ -263,6 +269,7 @@ const App: React.FC = () => {
   const handleImageGeneration = useCallback(async (description: string, locationName?: string, ambience?: string) => {
     if (!isImageGenEnabled || !description) return;
 
+    const epoch = ++imageEpoch.current;
     setImageGenError(null);
 
     // Sketch mode: show a cached frame for known locations instantly,
@@ -276,13 +283,15 @@ const App: React.FC = () => {
     try {
         if (imageMode === 'sketch') {
             const descriptor = await fetchSceneDescriptor(description, locationName, ambience);
+            if (epoch !== imageEpoch.current) return;
             if (locationName) cacheDescriptor(locationName, descriptor);
             setCurrentImageUrl(renderScene(descriptor));
         } else {
             const imageUrl = await generateImage(description);
-            setCurrentImageUrl(imageUrl);
+            if (epoch === imageEpoch.current) setCurrentImageUrl(imageUrl);
         }
     } catch (e) {
+        if (epoch !== imageEpoch.current) return;
         const err = e as Error;
         console.error("Image generation failed:", err.message);
         if (cached) {
@@ -298,7 +307,7 @@ const App: React.FC = () => {
             setIsImageGenEnabled(false);
         }
     } finally {
-        setIsGeneratingImage(false);
+        if (epoch === imageEpoch.current) setIsGeneratingImage(false);
     }
   }, [isImageGenEnabled, imageMode]);
 
@@ -506,13 +515,13 @@ const App: React.FC = () => {
     }
   };
 
-  const handleLevelUpConfirm = (newSpecial: SPECIAL) => {
+  const handleLevelUpConfirm = (newSpecial: SPECIAL, remaining: number) => {
     setGameState(prev => ({
         ...prev,
         player: {
             ...prev.player,
             special: newSpecial,
-            specialPoints: 0
+            specialPoints: remaining
         }
     }));
     setIsLevelUpOpen(false);
@@ -554,6 +563,12 @@ const App: React.FC = () => {
               return;
           }
 
+          imageEpoch.current += 1;
+          setIsGeneratingImage(false);
+          setTrackedName(null);
+          setLastTriedAction(null);
+          latestSequenceRef.current = null;
+          ttsService.stopAudio();
           adoptSessionId(save.sessionId);
           setRadioFeed(readSavedRadioFeed(save.radioFeed));
           setRadioEpoch(epoch => epoch + 1);
@@ -608,10 +623,12 @@ const App: React.FC = () => {
   };
 
   const handleToggleImageGen = () => {
+    imageEpoch.current += 1;
     setIsImageGenEnabled(prev => {
         const newState = !prev;
         if (!newState) {
             setCurrentImageUrl(null);
+            setIsGeneratingImage(false);
         } else {
             // If we are enabling it, clear any previous errors.
             setImageGenError(null);
@@ -619,6 +636,26 @@ const App: React.FC = () => {
         return newState;
     });
   };
+
+  const returnToMenu = () => {
+    if (isLoading || (!gameState.player.isDead && !window.confirm('Return to the main menu? Unsaved local progress will be lost.'))) return;
+    ttsService.stopAudio();
+    latestSequenceRef.current = null;
+    imageEpoch.current += 1;
+    setIsGeneratingImage(false);
+    setIsRadioPlaying(false);
+    setTrackedName(null);
+    setLastTriedAction(null);
+    setError(null);
+    setByokWarning(null);
+    setSaveMessage('');
+    setIsStarted(false);
+    setIsMuted(true);
+  };
+
+  useEffect(() => {
+    if (isStarted && storyHistory.at(-1)?.type !== 'error') window.scrollTo(0, 0);
+  }, [storyHistory, isStarted]);
 
   const apiKeysModalEl = apiKeysModal.open ? (
       <ApiKeysModal onClose={closeApiKeys} focusProvider={apiKeysModal.provider} message={apiKeysModal.message} />
@@ -658,16 +695,12 @@ const App: React.FC = () => {
   }
 
   if (gameState.player.isDead) {
-      return <GameOverScreen 
-          onRestart={() => {
-              setIsStarted(false);
-              setIsMuted(true);
-          }} 
-          onLoad={handleLoadGame}
-          saveExists={saveFileExists}
-      />;
+      return <GameOverScreen state={gameState} onRestart={returnToMenu}
+        onLoad={handleLoadGame} saveExists={saveFileExists} error={error} />;
   }
 
+  const active = gameState.quests.filter(q => q.status === 'active');
+  const tracked = active.find(q => q.name === trackedName) || active[0];
   const actionsDisabled = isLoading || isLevelUpOpen;
 
   // derive latest narrative text for narrator
@@ -680,7 +713,7 @@ const App: React.FC = () => {
   })();
 
   return (
-    <div className="w-full min-h-screen bg-black text-[#15ff00] p-2 sm:p-4 flex flex-col">
+    <main className="outpost play-screen">
        {isLevelUpOpen && (
           <LevelUpModal 
               player={gameState.player}
@@ -698,8 +731,10 @@ const App: React.FC = () => {
        )}
        {isQuestLogOpen && (
           <QuestLogModal
-              quests={gameState.quests} 
-              onClose={() => setIsQuestLogOpen(false)} 
+              quests={gameState.quests}
+              tracked={tracked?.name}
+              onTrack={setTrackedName}
+              onClose={() => setIsQuestLogOpen(false)}
           />
       )}
       {apiKeysModalEl}
@@ -710,86 +745,71 @@ const App: React.FC = () => {
               onClose={() => setIsMapOpen(false)}
           />
       )}
-      {/* ambience handled by howler.js */}
-      <div className="container mx-auto max-w-7xl border-2 border-[#15ff00]/50 p-2 sm:p-4 bg-black/80 flex flex-col flex-grow">
-        <GameHeader 
-            title={GAME_TITLE} 
-            location={gameState.location.name}
-            isMuted={isMuted}
-            onToggleMute={toggleMute}
-            onSaveGame={handleSaveGame}
-            saveMessage={saveMessage}
-            onOpenMap={() => setIsMapOpen(true)}
+      <div className="game-shell">
+        <GameHeader
+            title={GAME_TITLE} onReturn={returnToMenu}
+            isMuted={isMuted} onToggleMute={toggleMute}
+            onSaveGame={handleSaveGame} saveMessage={saveMessage}
             onOpenApiKeys={() => openApiKeys()}
             isImageGenEnabled={isImageGenEnabled}
             onToggleImageGen={handleToggleImageGen}
-            imageMode={imageMode}
-            onToggleImageMode={handleToggleImageMode}
+            imageMode={imageMode} onToggleImageMode={handleToggleImageMode}
             narratorText={latestNarrativeText}
             narratorSequence={latestSequenceRef.current?.segments || []}
             narratorSequenceId={latestSequenceRef.current?.id}
             onRadioPlayingChange={setIsRadioPlaying}
-            radioFeed={radioFeed}
-            radioEpoch={radioEpoch}
-            isTurnPending={isLoading}
+            radioFeed={radioFeed} radioEpoch={radioEpoch} isTurnPending={actionsDisabled}
         />
 
-        <div className="flex flex-col md:flex-row flex-grow gap-4 min-h-0">
-          {/* Left Panel */}
-          <div className="flex flex-col md:w-1/3 lg:w-1/4 space-y-4">
-            <StatusBar player={gameState.player} />
-            <Inventory inventory={gameState.player.inventory} onOpenModal={(itemName) => setInventoryModal({ open: true, itemName })} />
-            <QuestLog quests={gameState.quests} onOpenModal={() => setIsQuestLogOpen(true)} />
-          </div>
-
-          {/* Right Panel */}
-          <div className="flex flex-col md:w-2/3 lg:w-3/4 flex-grow min-h-0">
-            <ImageViewer 
-                imageUrl={currentImageUrl}
-                isLoading={isGeneratingImage}
-                isEnabled={isImageGenEnabled}
-                error={imageGenError}
-            />
-            <StoryDisplay storyHistory={storyHistory} />
-            <ActionButtons 
-                actions={gameState.suggestedActions || []} 
-                onAction={handlePlayerAction}
-                disabled={actionsDisabled}
-            />
-            <div className="mt-4 relative">
-                {byokWarning && (
-                  <div className="mb-2 flex flex-wrap items-center justify-center gap-2 text-yellow-300 text-base" role="status">
-                    <span>{byokWarning.text}</span>
-                    <button
-                      onClick={() => openApiKeys(byokWarning.provider, byokWarning.text)}
-                      className="px-2 py-0.5 border border-yellow-400/60 hover:bg-yellow-500/10 text-sm"
-                    >
-                      API KEYS
-                    </button>
-                    <button onClick={() => setByokWarning(null)} className="px-2 text-lg" aria-label="Dismiss warning">&times;</button>
-                  </div>
-                )}
-                {isLoading && <LoadingScreen />}
-                <PlayerInput onAction={handlePlayerAction} disabled={actionsDisabled} mentionOptions={mentionOptions} />
-                 {error && (
-                   <div className="text-center mt-2">
-                     <p className="text-red-500 animate-pulse">{error}</p>
-                     {lastTriedAction && lastTriedAction.sessionId === getActiveSessionId() && lastTriedAction.state.turnNo === gameState.turnNo && (
-                       <button
-                         onClick={() => handlePlayerAction(lastTriedAction.action, lastTriedAction.mentions, lastTriedAction)}
-                         disabled={isLoading}
-                         className="mt-2 px-4 py-1 bg-black/50 border border-[#15ff00] text-[#15ff00] hover:bg-green-900/40 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
-                       >
-                         RETRY LAST COMMAND
-                       </button>
-                     )}
-                   </div>
-                 )}
+        <div className="game-grid">
+          <section className="adventure">
+            <ImageViewer imageUrl={currentImageUrl} isLoading={isGeneratingImage} isEnabled={isImageGenEnabled}
+                error={imageGenError} location={gameState.location} turn={gameState.turnNo} onMap={() => setIsMapOpen(true)} />
+            <nav className="quick-stats" aria-label="Player and objectives">
+              <button onClick={() => setProfileOpen(true)}><Icon name="heart" />{gameState.player.hp}</button>
+              <button onClick={() => setIsQuestLogOpen(true)}><Icon name="flag" />Quests</button>
+              <button onClick={() => setInventoryModal({ open: true })}><Icon name="bag" />Gear</button>
+            </nav>
+            <StoryDisplay storyHistory={storyHistory} error={error} />
+            <div className="turn-panel">
+              {byokWarning && (
+                <div className="field-buttons warning" role="status">
+                  <span>{byokWarning.text}</span>
+                  <button className="tool" onClick={() => openApiKeys(byokWarning.provider, byokWarning.text)}>API keys</button>
+                  <button className="tool" onClick={() => setByokWarning(null)} aria-label="Dismiss warning"><Icon name="close" /></button>
+                </div>
+              )}
+              {error && (
+                <div className="field-buttons warning" role="alert">
+                  <span>{error}</span>
+                  {lastTriedAction && lastTriedAction.sessionId === getActiveSessionId() && lastTriedAction.state.turnNo === gameState.turnNo && (
+                    <button className="tool" onClick={() => handlePlayerAction(lastTriedAction.action, lastTriedAction.mentions, lastTriedAction)}
+                        disabled={actionsDisabled}>Retry last command</button>
+                  )}
+                </div>
+              )}
+              {isLoading && <LoadingScreen />}
+              <ActionButtons actions={gameState.suggestedActions || []} onAction={handlePlayerAction} disabled={actionsDisabled} />
+              <PlayerInput onAction={handlePlayerAction} disabled={actionsDisabled} mentionOptions={mentionOptions} />
             </div>
-          </div>
+          </section>
+
+          <aside className="game-rail" aria-label="Character and objectives">
+            <StatusBar player={gameState.player} />
+            <QuestLog quest={tracked} onOpenModal={() => setIsQuestLogOpen(true)} />
+            <Inventory inventory={gameState.player.inventory} onOpenModal={itemName => setInventoryModal({ open: true, itemName })} />
+          </aside>
+          {profileOpen && (
+            <FieldDialog title="Character" onClose={() => setProfileOpen(false)}>
+              <div className="field-inner">
+                <StatusBar player={gameState.player} />
+                {gameState.player.background && <p>{gameState.player.background}</p>}
+              </div>
+            </FieldDialog>
+          )}
         </div>
       </div>
-    </div>
+    </main>
   );
 };
 

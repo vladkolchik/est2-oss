@@ -1,5 +1,6 @@
 
 import React, { useMemo, useRef, useState } from 'react';
+import { Icon } from './MenuIcon';
 import { extractMentionsFromText } from '../services/mentions';
 
 interface PlayerInputProps {
@@ -33,10 +34,6 @@ function findActiveMention(text: string, caret: number): ActiveMention | null {
   if (start < 0) return null;
   return { start, end: caret, query: mentionToken };
 }
-
-const BlinkingCursor: React.FC = () => (
-    <span className="w-3 h-6 bg-[#15ff00] inline-block ml-1 animate-pulse" style={{ animation: 'blink 1s step-end infinite' }}></span>
-);
 
 const PlayerInput: React.FC<PlayerInputProps> = ({ onAction, disabled, mentionOptions = [] }) => {
   const [input, setInput] = useState('');
@@ -106,7 +103,7 @@ const PlayerInput: React.FC<PlayerInputProps> = ({ onAction, disabled, mentionOp
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!suggestionsOpen) return;
+    if (!suggestionsOpen || e.nativeEvent.isComposing) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -133,48 +130,50 @@ const PlayerInput: React.FC<PlayerInputProps> = ({ onAction, disabled, mentionOp
     }
   };
 
+  const insertAt = () => {
+    const element = inputRef.current;
+    const start = element?.selectionStart ?? input.length;
+    const prefix = input.slice(0, start);
+    const before = prefix + (/\S$/.test(prefix) ? ' @' : '@');
+    handleInputChange(before + input.slice(element?.selectionEnd ?? start), before.length);
+    element?.focus();
+    requestAnimationFrame(() => element?.setSelectionRange(before.length, before.length));
+  };
+
   return (
-    <form onSubmit={handleSubmit} className="relative flex items-center text-[19px]">
+    <form onSubmit={handleSubmit} className="command-box">
       {suggestionsOpen && (
-        <div className="absolute left-6 right-0 bottom-full mb-2 border border-[#15ff00]/60 bg-black/95 z-20">
+        <div className="mentions" id="mention-list" role="listbox" aria-label="Mention suggestions">
           {suggestions.map((suggestion, index) => (
-            <button
-              key={`${suggestion}-${index}`}
-              type="button"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                applyMention(suggestion);
-              }}
-              className={`w-full px-3 py-1 text-left text-[#15ff00] transition-colors duration-150 ${
-                index === highlightedIndex ? 'bg-green-900/60' : 'hover:bg-green-900/35'
-              }`}
-            >
+            <button key={suggestion} type="button" role="option" aria-selected={highlightedIndex === index}
+              id={'mention-' + index} tabIndex={-1}
+              onMouseDown={e => e.preventDefault()} onClick={() => applyMention(suggestion)}>
               @{suggestion}
             </button>
           ))}
         </div>
       )}
-      <label htmlFor="player-action" className="text-glow mr-2">&gt;</label>
-      <input
-        ref={inputRef}
-        id="player-action"
-        type="text"
-        value={input}
-        onChange={(e) => handleInputChange(e.target.value, e.target.selectionStart)}
+      <button type="button" onClick={insertAt} disabled={disabled} aria-label="Mention a person, place or item"
+        title="Mention a person, place or item">@</button>
+      <input ref={inputRef} id="player-action" aria-label="Your action" type="text" value={input}
+        role="combobox" aria-expanded={suggestionsOpen} aria-autocomplete="list"
+        aria-controls={suggestionsOpen ? 'mention-list' : undefined}
+        aria-activedescendant={suggestionsOpen ? 'mention-' + highlightedIndex : undefined}
+        onChange={e => handleInputChange(e.target.value, e.target.selectionStart)}
         onKeyDown={handleKeyDown}
         onBlur={() => {
           setTimeout(() => {
+            if (document.activeElement === inputRef.current) return;
             setActiveMention(null);
             setHighlightedIndex(0);
-          }, 80);
+          }, 120);
         }}
-        disabled={disabled}
-        className="flex-grow bg-transparent border-none focus:outline-none text-[#15ff00]"
-        autoComplete="off"
-        placeholder={disabled ? 'Awaiting response...' : 'What do you do?'}
-      />
+        disabled={disabled} autoComplete="off"
+        placeholder={disabled ? 'Awaiting response…' : 'What do you do?'} />
+      <button type="submit" className="primary" aria-label="Send action" disabled={disabled || !input.trim()}>
+        <span>Send</span><Icon name="arrow" />
+      </button>
     </form>
   );
-};
-
+}
 export default PlayerInput;

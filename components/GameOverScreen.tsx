@@ -1,44 +1,32 @@
-
 import React from 'react';
+import { Panorama } from './FieldGuide';
+import { Icon } from './MenuIcon';
+import type { GameState } from '../types';
 
 interface GameOverScreenProps {
-    onRestart: () => void;
-    onLoad: () => void;
-    saveExists: boolean;
+  state: GameState;
+  onRestart: () => void;
+  onLoad: () => void;
+  saveExists: boolean;
+  error: string | null;
 }
 
-const GameOverScreen: React.FC<GameOverScreenProps> = ({ onRestart, onLoad, saveExists }) => {
-    return (
-        <div className="w-full h-screen flex flex-col items-center justify-center bg-black p-4 text-center">
-             <pre className="text-sm sm:text-base text-red-500 text-glow">
-{`
- ██████╗  █████╗ ███╗   ███╗███████╗     ██████╗ ██╗   ██╗███████╗██████╗ 
-██╔════╝ ██╔══██╗████╗ ████║██╔════╝    ██╔════╝ ██║   ██║██╔════╝██╔══██╗
-██║  ███╗███████║██╔████╔██║█████╗      ██║  ███╗██║   ██║█████╗  ██████╔╝
-██║   ██║██╔══██║██║╚██╔╝██║██╔══╝      ██║   ██║╚██╗ ██╔╝██╔══╝  ██╔══██╗
-╚██████╔╝██║  ██║██║ ╚═╝ ██║███████╗    ╚██████╔╝ ╚████╔╝ ███████╗██║  ██║
- ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝     ╚═════╝   ╚═══╝  ╚══════╝╚═╝  ╚═╝
-`}
-            </pre>
-            <p className="text-2xl mt-4 mb-8 text-glow text-white">Your journey through the wasteland has come to an end.</p>
-            <div className="flex flex-col sm:flex-row gap-4">
-                 {saveExists && (
-                    <button 
-                        onClick={onLoad}
-                        className="px-8 py-4 bg-black/50 border-2 border-[#15ff00]/70 text-[#15ff00] text-2xl hover:bg-green-900/50 transition-all duration-300 text-glow"
-                    >
-                        LOAD LAST SAVE
-                    </button>
-                )}
-                <button 
-                    onClick={onRestart}
-                    className="px-8 py-4 bg-green-900/50 border-2 border-[#15ff00] text-[#15ff00] text-2xl hover:bg-green-800/50 transition-all duration-300 text-glow"
-                >
-                    TRY AGAIN
-                </button>
-            </div>
+export default function GameOverScreen({ state, onRestart, onLoad, saveExists, error }: GameOverScreenProps) {
+  const { player, location, turnNo } = state;
+  return (
+    <main className="outpost ending">
+      <div className="last-sunset"><Panorama band="dusk" align="xMaxYMid" /></div>
+      <section>
+        <div className="eyebrow">End of the road</div>
+        <h1>Game over</h1>
+        <h2>{player.name || 'Unnamed drifter'}</h2>
+        <p>Level {player.level}{turnNo != null && ' · Turn ' + turnNo} · {location.name}</p>
+        <div className="field-buttons">
+          {saveExists && <button className="tool primary" onClick={onLoad}><Icon name="undo" />Load last save</button>}
+          <button className={'tool ' + (!saveExists ? 'primary' : '')} onClick={onRestart}>Main menu<Icon name="arrow" /></button>
         </div>
-    );
-};
-
-export default GameOverScreen;
+        {error && <p role="alert" className="warning">{error}</p>}
+      </section>
+    </main>
+  );
+}

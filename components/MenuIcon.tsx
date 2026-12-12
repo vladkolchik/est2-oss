@@ -2,6 +2,18 @@ import React from 'react';
 
 // Small inline glyphs keep the menu self-contained, including offline save browsing.
 const paths = {
+  radio: 'M3 9h18v12H3zM4 9l15-6M6 13h5m-5 4h3m8-5a3 3 0 1 1 0 6 3 3 0 1 1 0-6',
+  save: 'M4 3h12l5 5v13H3V3zm3 0v6h9V3M7 21v-8h10v8',
+  mic: 'M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1m-7 8v4m-3 0h6',
+  route: 'M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zm6-2v16m6-14v16',
+  search: 'M10 3a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm5 12 6 6',
+  expand: 'M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6',
+  sliders: 'M3 6h12m4 0h2M3 12h3m4 0h11M3 18h10m4 0h4M15 4v4M10 10v4m7 2v4',
+  check: 'm4 12 5 5L20 6',
+  pin: 'M19 10q0 5-7 12Q5 15 5 10a7 7 0 0 1 14 0Zm-7-3a3 3 0 1 1 0 6 3 3 0 0 1 0-6',
+  undo: 'M3 10h11a6 6 0 0 1 0 12h-2M9 4l-6 6 6 6',
+  heart: 'M12 21 3 12C-2 5 7 0 12 6c5-6 14-1 9 6Z',
+  flag: 'M5 22V4q4-3 8-1t7 0v10q-3 2-7 0t-8 1',
   arrow: 'M4 12h16m-7-7 7 7-7 7',
   back: 'M20 12H4m7-7-7 7 7 7',
   cloud: 'M7 18H6a4 4 0 0 1-1-7.9 7 7 0 0 1 13.6-.9A4.5 4.5 0 0 1 18 18H7Z',

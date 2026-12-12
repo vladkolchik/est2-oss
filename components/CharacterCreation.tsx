@@ -21,7 +21,7 @@ const FACES = [
   'wasteland-medic', 'caravan-trader', 'tribal-hunter', 'raider-turncoat',
   'bounty-hunter', 'private-detective', 'ghoul-drifter', 'lucky-gambler',
 ];
-function Portrait({ id }: { id: string }) {
+export function Portrait({ id }: { id: string }) {
   const pos = FACES.indexOf(id);
   if (pos < 0) return <span aria-hidden="true" className="portrait custom-face" />;
   return <span aria-hidden="true" className="portrait" style={{

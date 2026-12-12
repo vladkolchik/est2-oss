@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { FieldDialog, Panorama } from './FieldGuide';
+import { Icon } from './MenuIcon';
 import { Howl } from 'howler';
 import { RADIO_STREAMS } from '../constants';
 import { soundService } from '../services/soundService';
@@ -15,8 +17,7 @@ interface RadioControlsProps {
 const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPlayingChange, feed, isBulletinBlocked }) => {
     const howlRef = useRef<Howl | null>(null);
     const shouldAutoplayRef = useRef<boolean>(false);
-    const dropdownRef = useRef<HTMLDivElement>(null);
-    const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
+    const [isOpen, setOpen] = useState<boolean>(false);
     const [isPlaying, setIsPlaying] = useState<boolean>(false);
     const [isBuffering, setIsBuffering] = useState<boolean>(false);
     const [volume, setVolume] = useState<number>(() => {
@@ -122,17 +123,6 @@ const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPla
         };
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [stationKey]);
-
-    // Close dropdown on outside click
-    useEffect(() => {
-        const handleClickOutside = (event: MouseEvent) => {
-            if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
-                setIsDropdownOpen(false);
-            }
-        };
-        document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
 
     // React to global mute
     useEffect(() => {
@@ -293,144 +283,40 @@ const RadioControls: React.FC<RadioControlsProps> = ({ isMutedGlobal, onRadioPla
         setStationKey(key);
     };
 
-    const isHeader = true; // header variant only for now
-
     return (
-        <div className={isHeader ? 'relative' : ''} ref={dropdownRef}>
-            <button
-                onMouseEnter={() => soundService.playUi('ui_menu_focus')}
-                onClick={() => { soundService.playUi('ui_menu_ok'); setIsDropdownOpen(prev => !prev); }}
-                className={`p-2 border border-transparent hover:border-[#15ff00]/50 transition-all duration-200 flex items-center gap-1 text-lg ${
-                    isPlaying ? 'text-[#15ff00] text-glow' : 'text-[#15ff00]/80 hover:text-[#15ff00]'
-                }`}
-                title="Radio controls"
-            >
-                <span className="font-medium">RADIO</span>
-                {isBuffering && <span className="text-xs opacity-80">(buffer…)</span>}
-                {isPlaying && <span className="w-1.5 h-1.5 bg-[#15ff00] rounded-full animate-pulse" />}
+        <>
+            <button type="button" className="nav-action" aria-label="Radio controls" aria-haspopup="dialog"
+                data-playing={isPlaying} onClick={() => { soundService.playUi('ui_menu_ok'); setOpen(true); }}>
+                <Icon name="radio" /><span>Radio</span>
             </button>
-
-            {isDropdownOpen && (
-                <div className="absolute top-full left-0 mt-1 bg-black/95 border border-[#15ff00]/50 rounded shadow-lg backdrop-blur-sm z-50 min-w-[220px]">
-                    <div className="p-2 space-y-2">
-                        {/* Station selector */}
-                        <div>
-                            <div className="px-1 pb-1 text-xs text-[#15ff00]/60 font-medium">Station</div>
-                            <div className="max-h-56 overflow-auto space-y-1 pr-1">
-                                {stationList.map((s) => (
-                                    <button
-                                        key={s.key}
-                                        onClick={() => selectStation(s.key)}
-                                        className={`w-full text-left px-2 py-1.5 rounded text-sm transition-all duration-200 flex items-center justify-between ${
-                                            stationKey === s.key ? 'bg-[#15ff00]/20 text-[#15ff00] hover:bg-[#15ff00]/30' : 'text-[#15ff00]/70 hover:bg-[#15ff00]/10 hover:text-[#15ff00]'
-                                        }`}
-                                        title={s.label}
-                                    >
-                                        <span className="truncate">{s.label}</span>
-                                        {stationKey === s.key && (
-                                            <span className="w-1.5 h-1.5 bg-[#15ff00] rounded-full" />
-                                        )}
-                                    </button>
-                                ))}
-                            </div>
-                        </div>
-
-                        <div className="border-t border-[#15ff00]/30" />
-
-                        {/* Transport controls */}
-                        <div className="flex items-center gap-2">
-                            <button
-                                onClick={handleTogglePlay}
-                                className="px-2 py-1 text-xs border border-[#15ff00]/50 text-[#15ff00] hover:bg-[#15ff00]/10 rounded"
-                                title={isPlaying ? 'Pause radio' : 'Play radio'}
-                            >
-                                {isBuffering ? 'BUFFER…' : isPlaying ? 'PAUSE' : 'PLAY'}
+            {isOpen && (
+                <FieldDialog title="Radio" className="audio-panel" onClose={() => setOpen(false)}>
+                    <div className="journal-cover"><Panorama band="kit" align="xMaxYMid" /></div>
+                    <div className="field-inner">
+                        <div className="eyebrow">{isBroadcasting ? 'News bulletin' : isPlaying ? 'On air' : 'Tuned to'}</div>
+                        <h3>{stationList.find(station => station.key === stationKey)?.label}</h3>
+                        <div className="field-buttons">
+                            <button className="tool primary" disabled={isBuffering} onClick={handleTogglePlay}>
+                                {isBuffering ? 'Buffering…' : isPlaying ? 'Pause' : 'Play'}
                             </button>
-                            <button
-                                onClick={handleStop}
-                                className="px-2 py-1 text-xs border border-[#15ff00]/50 text-[#15ff00] hover:bg-[#15ff00]/10 rounded"
-                                title="Stop radio"
-                            >
-                                STOP
-                            </button>
-                            {/* Volume */}
-                            <div className="flex items-center gap-1 ml-1">
-                                <span className="text-xs opacity-70">VOL</span>
-                                <input
-                                    type="range"
-                                    min={0}
-                                    max={1}
-                                    step={0.01}
-                                    value={volume}
-                                    onChange={(e) => changeVolume(Number(e.target.value))}
-                                    className="radio-vol w-20 cursor-pointer bg-transparent"
-                                    aria-label="Radio volume"
-                                    title="Radio volume"
-                                />
-                            </div>
+                            <button className="tool" onClick={handleStop}>Stop</button>
                         </div>
-
-                        {/* Error */}
-                        {error && (
-                            <div className="text-red-400 text-xs">{error}</div>
-                        )}
+                        <label htmlFor="radio-output">Radio volume <span>{Math.round(volume * 100)}%</span></label>
+                        <input id="radio-output" type="range" min={0} max={1} step={0.01} value={volume}
+                            onChange={event => changeVolume(event.currentTarget.valueAsNumber)} />
+                        {isMutedGlobal && <p>Game audio is muted. Unmute in settings.</p>}
+                        {error && <p className="warning" role="alert">{error}</p>}
+                        <div className="chooser">
+                            {stationList.map((station, i) => <button key={station.key}
+                                onClick={() => selectStation(station.key)} aria-pressed={station.key === stationKey}>
+                                <b>{String(i + 1).padStart(2, '0')}</b>{station.label}
+                            </button>)}
+                        </div>
                     </div>
-                </div>
+                </FieldDialog>
             )}
-            {/* Scoped styles for the custom volume slider */}
-            <style>{`
-                .radio-vol { 
-                    -webkit-appearance: none; 
-                    appearance: none; 
-                    background: transparent; 
-                }
-
-                /* WebKit (Chrome, new Edge, Safari) */
-                .radio-vol::-webkit-slider-runnable-track {
-                    height: 4px;
-                    background: rgba(21, 255, 0, 0.3);
-                    border-radius: 9999px;
-                }
-                .radio-vol::-webkit-slider-thumb {
-                    -webkit-appearance: none;
-                    appearance: none;
-                    width: 12px;
-                    height: 12px;
-                    border-radius: 2px;
-                    background: #15ff00;
-                    border: 1px solid rgba(21, 255, 0, 0.9);
-                    box-shadow: 0 0 8px rgba(21, 255, 0, 0.6);
-                    margin-top: -4px; /* center the thumb on the 4px track */
-                }
-                .radio-vol:hover::-webkit-slider-thumb {
-                    box-shadow: 0 0 10px rgba(21, 255, 0, 0.8);
-                }
-                .radio-vol:focus { outline: none; }
-
-                /* Firefox */
-                .radio-vol::-moz-range-track {
-                    height: 4px;
-                    background: rgba(21, 255, 0, 0.3);
-                    border-radius: 9999px;
-                }
-                .radio-vol::-moz-range-progress {
-                    height: 4px;
-                    background: rgba(21, 255, 0, 0.6);
-                    border-radius: 9999px;
-                }
-                .radio-vol::-moz-range-thumb {
-                    width: 12px;
-                    height: 12px;
-                    border-radius: 2px;
-                    background: #15ff00;
-                    border: 1px solid rgba(21, 255, 0, 0.9);
-                    box-shadow: 0 0 8px rgba(21, 255, 0, 0.6);
-                }
-            `}</style>
-        </div>
+        </>
     );
 };
 
 export default RadioControls;
-
-
